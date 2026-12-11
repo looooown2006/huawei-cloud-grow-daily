@@ -1,0 +1,735 @@
+"""Atomic task runner for Huawei Cloud Developer Growth Center (grow.developer.huaweicloud.com)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from account_ctx import (
+    AccountContext,
+    get_account_ctx,
+    load_config,
+    now_bj,
+    read_json,
+    today_bj,
+    write_json,
+)
+from login_ctl import LOGIN_URL_RE, _handle_mfa_bind_guide, _visible_body_text
+
+ISSUE_TEMPLATES = [
+    (
+        "文档补充建议：快速上手环境依赖说明",
+        "您好，在按 README 体验本项目时，建议在「快速开始」章节补充本地运行所需的最小依赖版本（如 Python / Node / SDK 版本要求）以及常见初始化报错排查说明，方便新开发者更顺利跑通。感谢维护！",
+    ),
+    (
+        "使用体验建议：补充示例输出与预期效果截图",
+        "您好，阅读仓库文档后整体结构很清晰，建议在示例运行章节补充一份典型命令行输出或预期结果说明，便于开发者核对本地运行是否成功。谢谢！",
+    ),
+    (
+        "功能与文档建议：增加参数配置项说明表",
+        "您好，在查阅配置流程时发现部分配置项含义需要翻看源码才能确认，建议在文档中增加简明的配置参数说明表及默认值说明，降低初次上手门槛。感谢开源分享！",
+    ),
+    (
+        "文档优化建议：补充依赖安装镜像源配置提示",
+        "您好，国内网络环境下安装部分依赖可能较慢，建议在安装指引中补充推荐的国内镜像源配置示例，提升复现效率。感谢维护团队！",
+    ),
+]
+
+
+def _dismiss_eco_protocol(page) -> None:
+    """Handle Huawei Cloud Developer Ecosystem 2-step protocol modal (#ecoDevUserProtocol) if present."""
+    for _ in range(3):
+        try:
+            modal = page.locator("#ecoDevUserProtocol")
+            if modal.count() == 0:
+                return
+            # Tick checkbox if present and unchecked
+            cb = modal.locator("input[type='checkbox']").first
+            if cb.count() > 0:
+                try:
+                    if not cb.is_checked():
+                        cb.click(force=True, timeout=3000)
+                        time.sleep(0.5)
+                except Exception:
+                    pass
+            btn = modal.locator("#protocol-submit-btn").first
+            if btn.count() > 0:
+                btn.click(timeout=5000)
+                time.sleep(2.5)
+            else:
+                return
+        except Exception:
+            return
+
+
+def _goto_grow(page, grow_url: str) -> bool:
+    page.goto(grow_url, wait_until="domcontentloaded", timeout=35000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    time.sleep(2.0)
+    _handle_mfa_bind_guide(page)
+    if LOGIN_URL_RE.search(page.url or ""):
+        return False
+    _dismiss_eco_protocol(page)
+    try:
+        page.locator("button:has-text('去完成'), button:has-text('签到'), button:has-text('已完成'), button:has-text('已签到')").first.wait_for(
+            state="visible", timeout=15000
+        )
+    except Exception:
+        pass
+    return True
+
+
+def _read_points_detail(page, grow_url: str) -> tuple[int, int]:
+    """Open '积分明细' and parse (total_points, today_earned_sum)."""
+    _goto_grow(page, grow_url)
+    total_pts = 0
+    today_sum = 0
+    today = today_bj()
+
+    # Click '积分明细' if visible
+    for sel in ["text=积分明细", "a:has-text('积分明细')", "button:has-text('积分明细')"]:
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible():
+                loc.click(timeout=5000)
+                time.sleep(3.0)
+                break
+        except Exception:
+            continue
+
+    text = _visible_body_text(page)
+    # Match total points near '当前积分' / '我的积分' / '总积分' / '可用积分' or '<N>\n积分\n积分明细'
+    m_total = re.search(r"(?:当前积分|我的积分|总积分|可用积分)[^\d]{0,12}(\d[\d,]*)", text)
+    if not m_total:
+        m_total = re.search(r"(\d[\d,]*)\s*\n\s*积分\s*\n\s*积分明细", text)
+    if m_total:
+        total_pts = int(m_total.group(1).replace(",", ""))
+
+    # Sum all today's +N point records (YYYY-MM-DD ... +N)
+    for line in text.splitlines():
+        if today in line:
+            for m in re.finditer(r"\+\s*(\d+)", line):
+                today_sum += int(m.group(1))
+
+    return total_pts, today_sum
+
+
+def _find_task_card_state(page, keywords: list[str]) -> tuple[str, Any]:
+    """Locate a task card matching any keyword via JS walk from action buttons.
+
+    Returns ('done'|'todo'|'missing', action_button_locator).
+    """
+    res = page.evaluate(
+        """(keywords) => {
+            document.querySelectorAll('[data-grow-target]').forEach(e => e.removeAttribute('data-grow-target'));
+            const btns = Array.from(document.querySelectorAll('button, a')).filter(b => {
+                const t = (b.innerText || '').trim();
+                return /^(签到|立即签到|已签到|去完成|已完成|去体验|去浏览)$/.test(t) && b.offsetParent !== null;
+            });
+            for (const kw of keywords) {
+                for (const b of btns) {
+                    let el = b.parentElement;
+                    let cardText = '';
+                    for (let depth = 0; depth < 6 && el; depth++) {
+                        const txt = (el.innerText || '').trim();
+                        if (txt.includes(kw) && txt.length < 500) {
+                            cardText = txt;
+                            break;
+                        }
+                        el = el.parentElement;
+                    }
+                    if (!cardText) continue;
+                    const m = cardText.match(/已完成\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
+                    const btnTxt = (b.innerText || '').trim();
+                    if (m) {
+                        const done = parseInt(m[1], 10), tot = parseInt(m[2], 10);
+                        if (tot > 0 && done >= tot) return {state: 'done', btnTxt};
+                        b.setAttribute('data-grow-target', '1');
+                        return {state: 'todo', btnTxt};
+                    }
+                    if (btnTxt === '已完成' || btnTxt === '已签到') return {state: 'done', btnTxt};
+                    b.setAttribute('data-grow-target', '1');
+                    return {state: 'todo', btnTxt};
+                }
+            }
+            return {state: 'missing', btnTxt: ''};
+        }""",
+        keywords,
+    )
+    st = res.get("state", "missing")
+    if st == "todo":
+        return "todo", page.locator("[data-grow-target='1']").first
+    return st, None
+
+
+def _click_card_action(card_btn) -> bool:
+    try:
+        card_btn.scroll_into_view_if_needed(timeout=4000)
+        card_btn.click(timeout=6000)
+        return True
+    except Exception:
+        try:
+            card_btn.click(force=True, timeout=4000)
+            return True
+        except Exception:
+            return False
+
+
+def _step_checkin(page, grow_url: str) -> str:
+    if not _goto_grow(page, grow_url):
+        return "needs_login"
+    state, card = _find_task_card_state(page, ["每日签到", "签到"])
+    if state == "done":
+        return "skipped_already_finished"
+    if state == "todo" and card is not None:
+        if _click_card_action(card):
+            time.sleep(3.0)
+            return "ok"
+    # Direct fallback button
+    for sel in ["button:has-text('每日签到')", "button:has-text('立即签到')", "text=每日签到"]:
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible():
+                loc.click(timeout=4000)
+                time.sleep(3.0)
+                return "ok"
+        except Exception:
+            continue
+    return "failed"
+
+
+def _step_devspace(context, page, grow_url: str) -> str:
+    if not _goto_grow(page, grow_url):
+        return "needs_login"
+    state, _ = _find_task_card_state(page, ["AI DevSpace", "DevSpace", "体验 AI"])
+    if state == "done":
+        return "skipped_already_finished"
+
+    work_page = context.new_page()
+    try:
+        work_page.goto("https://devstation.developer.huaweicloud.com/aidevspace", wait_until="domcontentloaded", timeout=35000)
+        try:
+            work_page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
+        time.sleep(3.0)
+
+        for sel in [
+            "a:has-text('进入')",
+            "button:has-text('进入')",
+            "text=体验版",
+            "input[type='checkbox']",
+            "button:has-text('同意并继续')",
+            "button:has-text('立即体验')",
+            "button:has-text('确定')",
+        ]:
+            try:
+                loc = work_page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    loc.click(timeout=5000)
+                    time.sleep(3.0)
+            except Exception:
+                continue
+
+        # Stay > 60s in DevSpace
+        time.sleep(65.0)
+        return "ok"
+    except Exception:
+        return "failed"
+    finally:
+        try:
+            work_page.close()
+        except Exception:
+            pass
+
+
+def _discover_harmony_cases(page) -> list[str]:
+    page.goto("https://harmonybp.developer.huaweicloud.com/cases", wait_until="domcontentloaded", timeout=35000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    time.sleep(3.0)
+    try:
+        urls = page.evaluate(
+            r"""() => Array.from(document.querySelectorAll('a[href]'))
+                .map(a => a.href)
+                .filter(h => /harmonybp\.developer\.huaweicloud\.com\/cases\/[^#?]+/.test(h))"""
+        )
+        return list(dict.fromkeys(urls))
+    except Exception:
+        return []
+
+
+def _step_harmony_browse(context, page, grow_url: str) -> str:
+    if not _goto_grow(page, grow_url):
+        return "needs_login"
+    state, _ = _find_task_card_state(page, ["每日浏览一个鸿蒙案例", "浏览一个鸿蒙案例", "鸿蒙案例"])
+    if state == "done":
+        return "skipped_already_finished"
+
+    work_page = context.new_page()
+    try:
+        cases = _discover_harmony_cases(work_page)
+        if not cases:
+            return "failed"
+        work_page.goto(cases[0], wait_until="domcontentloaded", timeout=30000)
+        time.sleep(35.0)
+        return "ok"
+    except Exception:
+        return "failed"
+    finally:
+        try:
+            work_page.close()
+        except Exception:
+            pass
+
+
+def _gitcode_star_repo(context, repo_url: str) -> str:
+    """Open a GitCode repo and click Star ONLY if not already starred (never unstar!)."""
+    gc = context.new_page()
+    try:
+        gc.goto(repo_url, wait_until="domcontentloaded", timeout=30000)
+        try:
+            gc.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
+        time.sleep(2.5)
+        text = _visible_body_text(gc)
+        if "登录" in text and "注册" in text and "Star" not in text:
+            return "needs_login"
+
+        # Dismiss AtomGit onboarding spotlight guide (.spotlight-guide) if present
+        for _ in range(3):
+            guide = gc.locator(".spotlight-guide")
+            if guide.count() == 0:
+                break
+            clicked_guide = False
+            for gsel in [
+                ".spotlight-guide button:has-text('跳过')",
+                ".spotlight-guide button:has-text('我知道了')",
+                ".spotlight-guide button:has-text('关闭')",
+                ".spotlight-guide button:has-text('完成')",
+                ".spotlight-guide .close",
+                ".spotlight-guide button",
+            ]:
+                try:
+                    gb = gc.locator(gsel).first
+                    if gb.count() > 0 and gb.is_visible():
+                        gb.click(timeout=2000)
+                        time.sleep(0.8)
+                        clicked_guide = True
+                        break
+                except Exception:
+                    continue
+            if not clicked_guide:
+                try:
+                    gc.keyboard.press("Escape")
+                    time.sleep(0.8)
+                except Exception:
+                    pass
+                break
+
+        # AtomGit / GitCode Star button (note: index 0 is mobile hidden, use :visible!)
+        star_group = gc.locator(".repo-action-group--star .status-btn >> visible=true").first
+        try:
+            star_group.wait_for(state="visible", timeout=12000)
+            cls = (star_group.get_attribute("class") or "").lower()
+            label = (star_group.inner_text(timeout=2000) or "").strip()
+            is_starred = "active" in cls or "starred" in cls or "已" in label or "取消" in label
+            if not is_starred:
+                svg_use = star_group.locator("use").first
+                if svg_use.count() > 0:
+                    href = (svg_use.get_attribute("href") or svg_use.get_attribute("xlink:href") or "").lower()
+                    if "filled" in href or "active" in href:
+                        is_starred = True
+            if is_starred:
+                return "already_starred"
+            star_group.click(timeout=5000)
+            time.sleep(3.5)
+            return "ok"
+        except Exception:
+            pass
+
+        for starred_sel in [
+            "button:has-text('已 Star')",
+            "button:has-text('已Star')",
+            "button:has-text('Starred')",
+            "button:has-text('取消 Star')",
+            "span:has-text('已Star')",
+            "span:has-text('已 Star')",
+            ".starred",
+        ]:
+            try:
+                loc = gc.locator(starred_sel).first
+                if loc.is_visible():
+                    return "already_starred"
+            except Exception:
+                continue
+
+        for star_sel in [
+            "button:has-text('Star')",
+            "a:has-text('Star')",
+            "div[role='button']:has-text('Star')",
+            "span.status-btn__text:has-text('Star')",
+            "[data-testid='star-button']",
+        ]:
+            try:
+                loc = gc.locator(star_sel).first
+                if loc.is_visible():
+                    label = (loc.inner_text(timeout=2000) or "").strip()
+                    if "已" in label or "Starred" in label or "取消" in label:
+                        return "already_starred"
+                    loc.click(timeout=5000)
+                    time.sleep(3.0)
+                    return "ok"
+            except Exception:
+                continue
+        return "failed"
+    finally:
+        try:
+            gc.close()
+        except Exception:
+            pass
+
+
+def _discover_gitcode_links(page) -> list[str]:
+    try:
+        hrefs = page.evaluate(
+            """() => Array.from(document.querySelectorAll('a[href]'))
+                .map(a => a.href)
+                .filter(h => /gitcode\\.(com|net)\\/[^\\/]+\\/[^\\/#?]+/i.test(h))"""
+        )
+        seen: list[str] = []
+        for h in hrefs:
+            clean = re.sub(r"\.git$", "", h.split("#")[0].split("?")[0].rstrip("/"))
+            if clean not in seen:
+                seen.append(clean)
+        return seen
+    except Exception:
+        return []
+
+
+def _step_harmony_star(ctx: AccountContext, context, page, grow_url: str) -> tuple[str, list[str]]:
+    ledger = read_json(ctx.star_ledger_path, {"harmony": [], "agent": []})
+    starred_set = set(ledger.get("harmony", []))
+
+    if not _goto_grow(page, grow_url):
+        return "needs_login", ledger.get("harmony", [])[-5:]
+    state, _ = _find_task_card_state(page, ["Star一个鸿蒙案例代码仓", "Star 一个鸿蒙案例代码仓", "鸿蒙案例代码仓"])
+    if state == "done":
+        return "skipped_already_finished", ledger.get("harmony", [])[-5:]
+
+    work_page = context.new_page()
+    candidates: list[str] = []
+    try:
+        cases = _discover_harmony_cases(work_page)
+        for case_url in cases[:6]:
+            try:
+                work_page.goto(case_url, wait_until="domcontentloaded", timeout=25000)
+                time.sleep(2.5)
+                for link in _discover_gitcode_links(work_page):
+                    if link not in candidates:
+                        candidates.append(link)
+                if any(c not in starred_set for c in candidates):
+                    break
+            except Exception:
+                continue
+
+        status = "failed"
+        tried = 0
+        for repo in candidates:
+            if repo in starred_set:
+                continue
+            tried += 1
+            if tried > 4:
+                break
+            res = _gitcode_star_repo(context, repo)
+            if res == "ok":
+                ledger.setdefault("harmony", []).append(repo)
+                write_json(ctx.star_ledger_path, ledger)
+                status = "ok"
+                break
+            if res == "already_starred":
+                ledger.setdefault("harmony", []).append(repo)
+                write_json(ctx.star_ledger_path, ledger)
+                starred_set.add(repo)
+                continue
+            if res == "needs_login":
+                status = "needs_login"
+                break
+    finally:
+        try:
+            work_page.close()
+        except Exception:
+            pass
+    recent = [u.split("/")[-1] for u in ledger.get("harmony", [])[-5:]]
+    return status, recent
+
+
+def _step_agent_star(ctx: AccountContext, context, page, grow_url: str, agent_url: str) -> str:
+    ledger = read_json(ctx.star_ledger_path, {"harmony": [], "agent": []})
+    starred_set = set(ledger.get("agent", []))
+
+    if not _goto_grow(page, grow_url):
+        return "needs_login"
+    state, card = _find_task_card_state(page, ["每周Star一个Agent开发实践中心代码仓", "Star 一个 Agent 实践中心代码仓", "Agent开发实践中心代码仓"])
+    if state == "done":
+        return "skipped_already_finished"
+
+    work_page = context.new_page()
+    try:
+        work_page.goto(agent_url, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(4.0)
+        candidates = _discover_gitcode_links(work_page)
+        tried = 0
+        for repo in candidates:
+            if repo in starred_set:
+                continue
+            tried += 1
+            if tried > 4:
+                break
+            res = _gitcode_star_repo(context, repo)
+            if res == "ok":
+                ledger.setdefault("agent", []).append(repo)
+                write_json(ctx.star_ledger_path, ledger)
+                return "ok"
+            if res == "already_starred":
+                ledger.setdefault("agent", []).append(repo)
+                write_json(ctx.star_ledger_path, ledger)
+                starred_set.add(repo)
+                continue
+            if res == "needs_login":
+                return "needs_login"
+        return "failed"
+    finally:
+        try:
+            work_page.close()
+        except Exception:
+            pass
+
+
+def _step_agent_issue(ctx: AccountContext, context, page, grow_url: str, agent_url: str) -> str:
+    if not _goto_grow(page, grow_url):
+        return "needs_login"
+    state, _ = _find_task_card_state(page, ["每周给Agent开发实践中心代码仓提 Issue", "提 Issue", "提交 Issue", "代码仓提 Issue"])
+    if state == "done":
+        return "skipped_already_finished"
+
+    issue_ledger = read_json(ctx.issue_ledger_path, {"submitted": []})
+    used_titles = {item.get("title") for item in issue_ledger.get("submitted", [])}
+    template = next((t for t in ISSUE_TEMPLATES if t[0] not in used_titles), None)
+    if template is None:
+        idx = len(issue_ledger.get("submitted", []))
+        base_t, base_b = ISSUE_TEMPLATES[idx % len(ISSUE_TEMPLATES)]
+        template = (f"{base_t}（{today_bj()}）", base_b)
+
+    work_page = context.new_page()
+    try:
+        work_page.goto(agent_url, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(4.0)
+        candidates = _discover_gitcode_links(work_page)
+        if not candidates:
+            return "failed"
+        repo = candidates[0]
+        new_issue_url = f"{repo}/issues/new"
+        work_page.goto(new_issue_url, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(3.5)
+        text = _visible_body_text(work_page)
+        if "登录" in text and "注册" in text and "标题" not in text:
+            return "needs_login"
+
+        title_inp = work_page.locator("input[placeholder*='标题'], input[name='title']").first
+        body_inp = work_page.locator("textarea").first
+        title_inp.wait_for(state="visible", timeout=10000)
+        title_inp.fill(template[0])
+        body_inp.fill(template[1])
+
+        submit = work_page.locator("button:has-text('创建'), button:has-text('提交'), button[type='submit']").first
+        submit.click(timeout=5000)
+        time.sleep(4.0)
+
+        issue_ledger.setdefault("submitted", []).append({"date": today_bj(), "repo": repo, "title": template[0]})
+        write_json(ctx.issue_ledger_path, issue_ledger)
+        return "ok"
+    except Exception:
+        return "failed"
+    finally:
+        try:
+            work_page.close()
+        except Exception:
+            pass
+
+
+def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: str) -> str:
+    if not _goto_grow(page, grow_url):
+        return "needs_login"
+    state, card = _find_task_card_state(page, ["每周实践一次鸿蒙案例", "实践一次鸿蒙案例"])
+    if state == "done":
+        return "skipped_already_finished"
+    if state != "todo" or card is None:
+        return "failed"
+
+    ledger = read_json(ctx.practice_ledger_path, {"records": []})
+    cutoff = (now_bj() - dt.timedelta(days=30)).strftime("%Y-%m-%d")
+    recent_urls = {r["url"] for r in ledger.get("records", []) if r.get("date", "") >= cutoff}
+
+    before_pages = len(context.pages)
+    if not _click_card_action(card):
+        return "failed"
+    time.sleep(4.0)
+    work_page = context.pages[-1] if len(context.pages) > before_pages else page
+    time.sleep(3.0)
+
+    try:
+        case_links = work_page.locator("a[href*='case'], a[href*='detail']")
+        chosen_url = ""
+        for i in range(min(case_links.count(), 10)):
+            href = case_links.nth(i).get_attribute("href") or ""
+            if href and href not in recent_urls:
+                chosen_url = href if href.startswith("http") else f"{work_page.url.rstrip('/')}/{href.lstrip('/')}"
+                break
+        if not chosen_url:
+            return "failed"
+
+        work_page.goto(chosen_url, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(3.5)
+
+        cloud_btn = work_page.locator("button:has-text('云端实践'), a:has-text('云端实践')").first
+        cloud_btn.wait_for(state="visible", timeout=10000)
+        cloud_btn.click(timeout=5000)
+        time.sleep(8.0)
+
+        # Wait for workspace / build action up to 3 minutes
+        for action_sel in ["button:has-text('立即创建')", "button:has-text('开始实践')", "button:has-text('编译')", "button:has-text('构建')"]:
+            try:
+                loc = work_page.locator(action_sel).first
+                if loc.is_visible():
+                    loc.click(timeout=5000)
+                    time.sleep(5.0)
+            except Exception:
+                continue
+
+        ledger.setdefault("records", []).append({"date": today_bj(), "url": chosen_url})
+        write_json(ctx.practice_ledger_path, ledger)
+        return "ok"
+    except Exception:
+        return "failed"
+    finally:
+        if work_page != page:
+            try:
+                work_page.close()
+            except Exception:
+                pass
+
+
+def _with_retry(fn, max_attempts: int = 2):
+    last = "failed"
+    for _ in range(max_attempts):
+        last = fn()
+        if last in ("ok", "skipped_already_finished", "needs_login"):
+            return last
+        time.sleep(2.0)
+    return last
+
+
+def run_all_tasks(ctx: AccountContext) -> dict:
+    cfg = load_config()
+    grow_url = cfg.get("grow_url", "https://grow.developer.huaweicloud.com/")
+    agent_url = cfg.get("agent_tasks_url", "https://hands-on-agent.developer.huaweicloud.com/#tasks")
+    enable_issue = bool(cfg.get("enable_weekly_issue", True))
+    enable_practice = bool(cfg.get("enable_weekly_cloud_practice", True))
+
+    from playwright.sync_api import sync_playwright
+
+    steps: dict[str, str] = {}
+    points_before = 0
+    points_after = 0
+    today_delta = 0
+    starred_recent: list[str] = []
+    abort_reason: str | None = None
+    needs_human = False
+
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(ctx.cdp_url)
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = context.pages[0] if context.pages else context.new_page()
+
+        if not _goto_grow(page, grow_url):
+            abort_reason = "not_logged_in"
+            needs_human = True
+        else:
+            points_before, _ = _read_points_detail(page, grow_url)
+
+            steps["每日签到"] = _with_retry(lambda: _step_checkin(page, grow_url))
+            if steps["每日签到"] == "needs_login":
+                abort_reason = "login_expired_at_checkin"
+                needs_human = True
+            else:
+                steps["体验AI_DevSpace"] = _with_retry(lambda: _step_devspace(context, page, grow_url))
+                steps["每日浏览鸿蒙案例"] = _with_retry(lambda: _step_harmony_browse(context, page, grow_url))
+
+                st, starred_recent = _step_harmony_star(ctx, context, page, grow_url)
+                if st == "failed":
+                    st, starred_recent = _step_harmony_star(ctx, context, page, grow_url)
+                steps["鸿蒙案例Star"] = st
+
+                steps["Agent代码仓Star"] = _with_retry(lambda: _step_agent_star(ctx, context, page, grow_url, agent_url))
+                if enable_issue:
+                    steps["Agent代码仓提Issue"] = _with_retry(lambda: _step_agent_issue(ctx, context, page, grow_url, agent_url))
+                if enable_practice:
+                    steps["每周鸿蒙云端实践"] = _with_retry(lambda: _step_weekly_cloud_practice(ctx, context, page, grow_url))
+
+                # Allow points ledger to settle before final read
+                time.sleep(10.0)
+                points_after, today_delta = _read_points_detail(page, grow_url)
+                if today_delta == 0 and points_after > points_before:
+                    today_delta = points_after - points_before
+
+    if any(v == "needs_login" for v in steps.values()):
+        needs_human = True
+        abort_reason = abort_reason or "gitcode_or_grow_needs_login"
+
+    result = {
+        "account": ctx.account_id,
+        "date": today_bj(),
+        "at": now_bj().isoformat(),
+        "points_before": points_before,
+        "points_after": points_after,
+        "delta": today_delta,
+        "steps": steps,
+        "starred_harmony_recent": starred_recent,
+        "abort": abort_reason,
+        "needs_human": needs_human,
+    }
+    write_json(ctx.state_dir / "last-run.json", result)
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run daily & weekly Grow tasks for one account")
+    parser.add_argument("--account", default="1")
+    args = parser.parse_args()
+
+    ctx = get_account_ctx(args.account)
+    res = run_all_tasks(ctx)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+    if res.get("needs_human"):
+        return 2
+    if any(v == "failed" for v in res.get("steps", {}).values()):
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

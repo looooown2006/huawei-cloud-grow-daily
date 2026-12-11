@@ -1,0 +1,15 @@
+{
+  "accounts": ["1"],
+  "chrome_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "base_cdp_port": 9322,
+  "use_proxy": false,
+  "stagger_min_sec": 60,
+  "stagger_max_sec": 180,
+  "min_commit_gb": 2.0,
+  "enable_weekly_cloud_practice": true,
+  "enable_weekly_issue": true,
+  "grow_url": "https://grow.developer.huaweicloud.com/",
+  "agent_tasks_url": "https://hands-on-agent.developer.huaweicloud.com/#tasks",
+  "harmony_cases_url": "https://developer.huaweicloud.com/develop/aigallery/home",
+  "gitcode_url": "https://gitcode.com/"
+}
