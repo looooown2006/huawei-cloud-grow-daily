@@ -80,11 +80,13 @@ def _goto_grow(page, grow_url: str) -> bool:
         return False
     _dismiss_eco_protocol(page)
     try:
-        page.locator("button:has-text('去完成'), button:has-text('签到'), button:has-text('已完成'), button:has-text('已签到')").first.wait_for(
-            state="visible", timeout=15000
-        )
+        page.locator(
+            "text=登录/注册查看您的积分, button:has-text('去完成'), button:has-text('签到'), button:has-text('已完成'), button:has-text('已签到')"
+        ).first.wait_for(state="visible", timeout=15000)
     except Exception:
         pass
+    if "登录/注册查看您的积分" in _visible_body_text(page):
+        return False
     return True
 
 
@@ -518,6 +520,39 @@ def _step_agent_star(ctx: AccountContext, context, page, grow_url: str, agent_ur
             pass
 
 
+def _dismiss_atomgit_guide(gc) -> None:
+    """Dismiss AtomGit onboarding spotlight guide (.spotlight-guide) if present."""
+    for _ in range(3):
+        guide = gc.locator(".spotlight-guide")
+        if guide.count() == 0:
+            break
+        clicked_guide = False
+        for gsel in [
+            ".spotlight-guide button:has-text('跳过')",
+            ".spotlight-guide button:has-text('我知道了')",
+            ".spotlight-guide button:has-text('关闭')",
+            ".spotlight-guide button:has-text('完成')",
+            ".spotlight-guide .close",
+            ".spotlight-guide button",
+        ]:
+            try:
+                gb = gc.locator(gsel).first
+                if gb.count() > 0 and gb.is_visible():
+                    gb.click(timeout=2000)
+                    time.sleep(0.8)
+                    clicked_guide = True
+                    break
+            except Exception:
+                continue
+        if not clicked_guide:
+            try:
+                gc.keyboard.press("Escape")
+                time.sleep(0.8)
+            except Exception:
+                pass
+            break
+
+
 def _step_agent_issue(ctx: AccountContext, context, page, grow_url: str, agent_url: str) -> str:
     if not _goto_grow(page, grow_url):
         return "needs_login"
@@ -543,22 +578,71 @@ def _step_agent_issue(ctx: AccountContext, context, page, grow_url: str, agent_u
         repo = candidates[0]
         new_issue_url = f"{repo}/issues/new"
         work_page.goto(new_issue_url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(3.5)
+        time.sleep(5.0)
+        _dismiss_atomgit_guide(work_page)
         text = _visible_body_text(work_page)
-        if "登录" in text and "注册" in text and "标题" not in text:
+        if "登录" in text and "注册" in text and "Issue" not in text:
             return "needs_login"
 
-        title_inp = work_page.locator("input[placeholder*='标题'], input[name='title']").first
-        body_inp = work_page.locator("textarea").first
-        title_inp.wait_for(state="visible", timeout=10000)
+        # Handle repos that disable blank issues and show a template chooser
+        if "Issue 模板" in text or "空白issue模板" in text or "模板" in text:
+            for tsel in [
+                "a:has-text('使用模板')",
+                "button:has-text('使用模板')",
+                "a[href*='template=']",
+                "button:has-text('开始')",
+                "a:has-text('新建')",
+            ]:
+                try:
+                    tbtn = work_page.locator(tsel).first
+                    if tbtn.count() > 0 and tbtn.is_visible():
+                        tbtn.click(timeout=5000)
+                        time.sleep(4.0)
+                        break
+                except Exception:
+                    continue
+
+        title_inp = work_page.locator("input[placeholder*='Issue 标题'], input[placeholder*='标题'], input[name='title']").first
+        title_inp.wait_for(state="visible", timeout=15000)
+        # Wait for AtomGit SSR hydration & lazy Markdown editor to replace skeleton fallback
+        try:
+            work_page.locator(".markdown-editor-fallback").wait_for(state="hidden", timeout=20000)
+        except Exception:
+            time.sleep(5.0)
+        time.sleep(1.5)
+        title_inp.click(timeout=5000)
         title_inp.fill(template[0])
-        body_inp.fill(template[1])
 
-        submit = work_page.locator("button:has-text('创建'), button:has-text('提交'), button[type='submit']").first
+        # Fill hydrated Markdown editor
+        ed = work_page.locator("textarea:visible, [contenteditable='true']:visible, .cm-content:visible, .ProseMirror:visible").first
+        try:
+            ed.wait_for(state="visible", timeout=10000)
+            ed.click(timeout=3000)
+            tag = ed.evaluate("e => e.tagName")
+            if tag == "TEXTAREA":
+                ed.fill(template[1])
+            else:
+                work_page.keyboard.insert_text(template[1])
+        except Exception:
+            pass
+
+        submit = work_page.locator(
+            "button:has-text('新建 Issue'):not([disabled]), button:has-text('创建 Issue'):not([disabled]), button:has-text('提交'):not([disabled])"
+        ).first
+        submit.wait_for(state="visible", timeout=10000)
         submit.click(timeout=5000)
-        time.sleep(4.0)
+        time.sleep(5.0)
 
-        issue_ledger.setdefault("submitted", []).append({"date": today_bj(), "repo": repo, "title": template[0]})
+        # Verify navigation away from /issues/new
+        if "/issues/new" in (work_page.url or ""):
+            return "failed"
+
+        issue_ledger.setdefault("submitted", []).append({
+            "date": today_bj(),
+            "repo": repo,
+            "title": template[0],
+            "url": work_page.url,
+        })
         write_json(ctx.issue_ledger_path, issue_ledger)
         return "ok"
     except Exception:
@@ -573,63 +657,72 @@ def _step_agent_issue(ctx: AccountContext, context, page, grow_url: str, agent_u
 def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: str) -> str:
     if not _goto_grow(page, grow_url):
         return "needs_login"
-    state, card = _find_task_card_state(page, ["每周实践一次鸿蒙案例", "实践一次鸿蒙案例"])
+    state, _ = _find_task_card_state(page, ["每周实践一次鸿蒙案例", "实践一次鸿蒙案例"])
     if state == "done":
         return "skipped_already_finished"
-    if state != "todo" or card is None:
-        return "failed"
 
     ledger = read_json(ctx.practice_ledger_path, {"records": []})
     cutoff = (now_bj() - dt.timedelta(days=30)).strftime("%Y-%m-%d")
     recent_urls = {r["url"] for r in ledger.get("records", []) if r.get("date", "") >= cutoff}
 
-    before_pages = len(context.pages)
-    if not _click_card_action(card):
-        return "failed"
-    time.sleep(4.0)
-    work_page = context.pages[-1] if len(context.pages) > before_pages else page
-    time.sleep(3.0)
-
+    work_page = context.new_page()
     try:
-        case_links = work_page.locator("a[href*='case'], a[href*='detail']")
+        cases = _discover_harmony_cases(work_page)
         chosen_url = ""
-        for i in range(min(case_links.count(), 10)):
-            href = case_links.nth(i).get_attribute("href") or ""
-            if href and href not in recent_urls:
-                chosen_url = href if href.startswith("http") else f"{work_page.url.rstrip('/')}/{href.lstrip('/')}"
-                break
+        for case_url in cases[:10]:
+            if case_url in recent_urls:
+                continue
+            work_page.goto(case_url, wait_until="domcontentloaded", timeout=30000)
+            time.sleep(3.5)
+            body_text = _visible_body_text(work_page)
+            # Zero-spend guard: NEVER select a case requiring paid cloud resources
+            if any(k in body_text for k in ("需要付费", "付费开通", "费用预估", "按需购买")):
+                continue
+            chosen_url = case_url
+            break
+
         if not chosen_url:
             return "failed"
 
-        work_page.goto(chosen_url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(3.5)
-
-        cloud_btn = work_page.locator("button:has-text('云端实践'), a:has-text('云端实践')").first
+        cloud_btn = work_page.locator("button.cp-btn--primary:has-text('云端实践'), button:has-text('云端实践')").first
         cloud_btn.wait_for(state="visible", timeout=10000)
+        before_pages = len(context.pages)
         cloud_btn.click(timeout=5000)
-        time.sleep(8.0)
+        time.sleep(6.0)
+        active = context.pages[-1] if len(context.pages) > before_pages else work_page
 
-        # Wait for workspace / build action up to 3 minutes
-        for action_sel in ["button:has-text('立即创建')", "button:has-text('开始实践')", "button:has-text('编译')", "button:has-text('构建')"]:
-            try:
-                loc = work_page.locator(action_sel).first
-                if loc.is_visible():
-                    loc.click(timeout=5000)
-                    time.sleep(5.0)
-            except Exception:
-                continue
-
-        ledger.setdefault("records", []).append({"date": today_bj(), "url": chosen_url})
-        write_json(ctx.practice_ledger_path, ledger)
-        return "ok"
+        # If redirected into 作业中心 (/cloud/...), click free creation/build actions
+        if "/cloud" in (active.url or ""):
+            for action_sel in [
+                "button:has-text('立即创建')",
+                "button:has-text('创建项目')",
+                "button:has-text('开始实践')",
+                "button:has-text('编译')",
+                "button:has-text('构建')",
+            ]:
+                try:
+                    loc = active.locator(action_sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        loc.click(timeout=5000)
+                        time.sleep(5.0)
+                except Exception:
+                    continue
+            ledger.setdefault("records", []).append({"date": today_bj(), "url": chosen_url})
+            write_json(ctx.practice_ledger_path, ledger)
+            if active != work_page:
+                try:
+                    active.close()
+                except Exception:
+                    pass
+            return "ok"
+        return "failed"
     except Exception:
         return "failed"
     finally:
-        if work_page != page:
-            try:
-                work_page.close()
-            except Exception:
-                pass
+        try:
+            work_page.close()
+        except Exception:
+            pass
 
 
 def _with_retry(fn, max_attempts: int = 2):
