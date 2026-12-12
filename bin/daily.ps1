@@ -61,8 +61,10 @@ $preflightJson = & $Py "$Bin\preflight.py"
 $preflightExit = $LASTEXITCODE
 if ($preflightExit -ne 0) {
     Write-Output $preflightJson
-    Write-Summary "ENV_ERROR" 40 @{} "preflight failed" "fix_env" 0
-    Write-Heartbeat "ENV_ERROR" "preflight failed"
+    if (-not $Check) {
+        Write-Summary "ENV_ERROR" 40 @{} "preflight failed" "fix_env" 0
+        Write-Heartbeat "ENV_ERROR" "preflight failed"
+    }
     exit 40
 }
 $preflight = $preflightJson | ConvertFrom-Json
