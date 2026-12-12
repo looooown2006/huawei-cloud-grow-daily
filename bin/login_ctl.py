@@ -192,34 +192,17 @@ def _log_auto_login(ctx: AccountContext, record: dict) -> None:
 
 
 def auto_heal(ctx: AccountContext, headless: bool = False) -> dict:
-    """Guarded password self-healing (max 1/day, pauses after 3 consecutive bad_credentials)."""
+    """Two-stage self-healing:
+    Stage 1 (free): Huawei SSO redirect refresh (never burns daily password-login budget).
+    Stage 2 (guarded): Password login (max 1/day, pauses after 3 consecutive bad_credentials,
+                       skips MFA bind guide, uses QQ IMAP OTP if configured).
+    """
     gate = read_json(ctx.relogin_gate_path, {"last_date": "", "today_count": 0, "consecutive_bad_cred": 0})
     today = today_bj()
     if gate.get("last_date") != today:
         gate["last_date"] = today
         gate["today_count"] = 0
 
-    if gate.get("consecutive_bad_cred", 0) >= 3:
-        res = {"ok": False, "reason": "paused_bad_credentials_3x", "needs_human": True}
-        _log_auto_login(ctx, res)
-        return res
-
-    if gate.get("today_count", 0) >= 1:
-        res = {"ok": False, "reason": "daily_relogin_limit_reached", "needs_human": True}
-        _log_auto_login(ctx, res)
-        return res
-
-    username, password, cred_err = _load_credentials(ctx)
-    if cred_err or not username or not password:
-        res = {"ok": False, "reason": cred_err or "cred_file_read=false", "needs_human": True}
-        _log_auto_login(ctx, res)
-        return res
-
-    gate["today_count"] = int(gate.get("today_count", 0)) + 1
-    write_json(ctx.relogin_gate_path, gate)
-
-    cfg = load_config()
-    grow_url = cfg.get("grow_url", "https://grow.developer.huaweicloud.com/")
     start_res = start_browser(ctx, headless=headless)
     if not start_res.get("ok"):
         res = {"ok": False, "reason": f"browser_start_failed: {start_res.get('error')}", "needs_human": False}
@@ -235,6 +218,56 @@ def auto_heal(ctx: AccountContext, headless: bool = False) -> dict:
     auth_url = "https://auth.huaweicloud.com/authui/login?service=https%3A%2F%2Fgrow.developer.huaweicloud.com%2F&locale=zh-cn"
 
     try:
+        # Stage 1: Free SSO redirect refresh (does NOT count toward daily password-login limit)
+        sso_ok = False
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(ctx.cdp_url)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = context.pages[0] if context.pages else context.new_page()
+            try:
+                page.goto(auth_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(3.5)
+                if "grow.developer.huaweicloud.com" in (page.url or ""):
+                    try:
+                        page.locator("text=登录/注册查看您的积分, text=已完成 0/1, text=已完成 1/1").first.wait_for(
+                            state="visible", timeout=15000
+                        )
+                    except Exception:
+                        time.sleep(4.0)
+                    body_txt = _visible_body_text(page)
+                    if "登录/注册查看您的积分" not in body_txt and ("已完成 0/1" in body_txt or "已完成 1/1" in body_txt):
+                        sso_ok = True
+            except Exception as exc:
+                last_reason = f"sso_probe_error: {exc}"
+
+        if sso_ok:
+            gate["consecutive_bad_cred"] = 0
+            write_json(ctx.relogin_gate_path, gate)
+            pin_cookies(ctx)
+            res = {"ok": True, "reason": "sso_refresh_ok", "mfa_guide_skipped": False}
+            _log_auto_login(ctx, res)
+            return res
+
+        # Stage 2: Guarded password login (enforce anti-loop & anti-lockout gates)
+        if gate.get("consecutive_bad_cred", 0) >= 3:
+            res = {"ok": False, "reason": "paused_bad_credentials_3x", "needs_human": True}
+            _log_auto_login(ctx, res)
+            return res
+
+        if gate.get("today_count", 0) >= 1:
+            res = {"ok": False, "reason": "daily_relogin_limit_reached", "needs_human": True}
+            _log_auto_login(ctx, res)
+            return res
+
+        username, password, cred_err = _load_credentials(ctx)
+        if cred_err or not username or not password:
+            res = {"ok": False, "reason": cred_err or "cred_file_read=false", "needs_human": True}
+            _log_auto_login(ctx, res)
+            return res
+
+        gate["today_count"] = int(gate.get("today_count", 0)) + 1
+        write_json(ctx.relogin_gate_path, gate)
+
         while attempts < 2:
             attempts += 1
             with sync_playwright() as p:

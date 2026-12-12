@@ -12,7 +12,17 @@ $Bin = $PSScriptRoot
 $Py = "python"
 $SummaryPath = Join-Path $Root "reports\daily-summary.json"
 $HeartbeatPath = Join-Path $Root "state\heartbeat.json"
+$LockDir = Join-Path $Root ".daily.lock"
 $Today = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyy-MM-dd")
+
+# If main/retry just started (e.g., simultaneous StartWhenAvailable on wake-up), do not false-alert
+if (Test-Path $LockDir) {
+    $lockAgeMin = ((Get-Date) - (Get-Item $LockDir).LastWriteTime).TotalMinutes
+    if ($lockAgeMin -lt 30) {
+        Write-Output "[watchdog] Run actively in progress (${lockAgeMin}m), deferring alert."
+        exit 0
+    }
+}
 
 $alerts = @()
 

@@ -116,9 +116,10 @@ def _read_points_detail(page, grow_url: str) -> tuple[int, int]:
     if m_total:
         total_pts = int(m_total.group(1).replace(",", ""))
 
-    # Sum all today's +N point records (YYYY-MM-DD ... +N)
+    # Sum all today's +N point records (YYYY-MM-DD or YYYY/MM/DD ... +N)
+    today_slash = today.replace("-", "/")
     for line in text.splitlines():
-        if today in line:
+        if today in line or today_slash in line:
             for m in re.finditer(r"\+\s*(\d+)", line):
                 today_sum += int(m.group(1))
 
@@ -808,13 +809,74 @@ def run_all_tasks(ctx: AccountContext) -> dict:
     return result
 
 
+def _log_step(ctx: AccountContext, step: str, status: str, detail: str = "") -> None:
+    log_file = ctx.logs_dir / f"tasks-{today_bj()}.jsonl"
+    rec = {"at": now_bj().isoformat(), "step": step, "status": status}
+    if detail:
+        rec["detail"] = detail[:300]
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def run_single_step(ctx: AccountContext, step_key: str) -> dict:
+    """Run a single named task step for targeted debugging or MuseAI selective retries."""
+    cfg = load_config()
+    grow_url = cfg.get("grow_url", "https://grow.developer.huaweicloud.com/")
+    agent_url = cfg.get("agent_tasks_url", "https://hands-on-agent.developer.huaweicloud.com/#tasks")
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(ctx.cdp_url)
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = context.pages[0] if context.pages else context.new_page()
+
+        if not _goto_grow(page, grow_url):
+            _log_step(ctx, step_key, "needs_login", "not_logged_in")
+            return {"step": step_key, "status": "needs_login"}
+
+        if step_key == "checkin":
+            st = _with_retry(lambda: _step_checkin(page, grow_url))
+        elif step_key == "devspace":
+            st = _with_retry(lambda: _step_devspace(context, page, grow_url))
+        elif step_key == "harmony_browse":
+            st = _with_retry(lambda: _step_harmony_browse(context, page, grow_url))
+        elif step_key == "harmony_star":
+            st, _ = _step_harmony_star(ctx, context, page, grow_url)
+        elif step_key == "agent_star":
+            st = _with_retry(lambda: _step_agent_star(ctx, context, page, grow_url, agent_url))
+        elif step_key == "agent_issue":
+            st = _with_retry(lambda: _step_agent_issue(ctx, context, page, grow_url, agent_url))
+        elif step_key == "cloud_practice":
+            st = _with_retry(lambda: _step_weekly_cloud_practice(ctx, context, page, grow_url))
+        else:
+            return {"step": step_key, "status": "invalid_step"}
+
+        _log_step(ctx, step_key, st)
+        pts, delta = _read_points_detail(page, grow_url)
+        return {"step": step_key, "status": st, "points_after": pts, "today_delta": delta}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run daily & weekly Grow tasks for one account")
     parser.add_argument("--account", default="1")
+    parser.add_argument(
+        "--step",
+        choices=["checkin", "devspace", "harmony_browse", "harmony_star", "agent_star", "agent_issue", "cloud_practice"],
+        help="Optional: run only one specific task step",
+    )
     args = parser.parse_args()
 
     ctx = get_account_ctx(args.account)
+    if args.step:
+        res = run_single_step(ctx, args.step)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if res.get("status") == "needs_login":
+            return 2
+        return 0 if res.get("status") in ("ok", "skipped_already_finished") else 3
+
     res = run_all_tasks(ctx)
+    for k, v in res.get("steps", {}).items():
+        _log_step(ctx, k, v)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
     if res.get("needs_human"):

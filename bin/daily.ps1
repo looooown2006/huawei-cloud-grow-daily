@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$Check,
     [switch]$AlertTest,
+    [switch]$Force,
     [ValidateSet("main", "retry")]
     [string]$Mode = "main"
 )
@@ -94,33 +95,34 @@ if ($Check) {
     if ($allOk) { exit 0 } else { exit 10 }
 }
 
-# 4. Idempotent retry guard (only rerun if today missing or incomplete; max 2 runs/day)
+# 4. Idempotent guard (skip redundant same-day main/retry when today already OK)
 $today = Get-TodayBJ
 $prevRunCount = 0
-if ($Mode -eq "retry" -and (Test-Path $SummaryPath)) {
+if (Test-Path $SummaryPath) {
     try {
         $prev = Get-Content $SummaryPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($prev.date -eq $today) {
             $prevRunCount = [int]($prev.run_count)
-            if ($prev.result -eq "OK") {
-                Write-Output "[retry] Today already OK, skipping."
+            if ($prev.result -eq "OK" -and -not $Force) {
+                Write-Output "[$Mode] Today already OK, skipping (pass -Force to override)."
                 exit 0
             }
-            if ($prevRunCount -ge 2) {
-                Write-Output "[retry] Max 2 runs/day reached, skipping."
-                exit 0
-            }
-            # Only retry if clearly incomplete (no steps recorded or abort/ENV_ERROR/SKIP_BUSY)
-            $incomplete = ($prev.result -in @("ENV_ERROR", "SKIP_BUSY", "NEEDS_LOGIN"))
-            if (-not $incomplete -and $prev.accounts) {
-                foreach ($p in $prev.accounts.PSObject.Properties) {
-                    $stCount = if ($p.Value.steps) { @($p.Value.steps.PSObject.Properties).Count } else { 0 }
-                    if ($stCount -lt 4) { $incomplete = $true }
+            if ($Mode -eq "retry") {
+                if ($prevRunCount -ge 2) {
+                    Write-Output "[retry] Max 2 runs/day reached, skipping."
+                    exit 0
                 }
-            }
-            if (-not $incomplete) {
-                Write-Output "[retry] Previous run completed steps (real action failure), not retrying blindly."
-                exit 0
+                $incomplete = ($prev.result -in @("ENV_ERROR", "SKIP_BUSY", "NEEDS_LOGIN"))
+                if (-not $incomplete -and $prev.accounts) {
+                    foreach ($p in $prev.accounts.PSObject.Properties) {
+                        $stCount = if ($p.Value.steps) { @($p.Value.steps.PSObject.Properties).Count } else { 0 }
+                        if ($stCount -lt 4) { $incomplete = $true }
+                    }
+                }
+                if (-not $incomplete) {
+                    Write-Output "[retry] Previous run completed steps (real action failure), not retrying blindly."
+                    exit 0
+                }
             }
         }
     } catch {}
