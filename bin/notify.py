@@ -41,27 +41,31 @@ def send_pushplus(title: str, content: str, template: str = "txt") -> tuple[bool
         "template": template,
     }, ensure_ascii=False).encode("utf-8")
 
-    # Direct connection by default so proxy outage never breaks alerting
+    # Direct connection by default so proxy outage never breaks alerting; retry transient TLS/network blips
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(
-        PUSHPLUS_API,
-        data=payload,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
-    try:
-        with opener.open(req, timeout=20) as resp:
-            body = resp.read().decode("utf-8", "replace")
-            data = json.loads(body)
-            if data.get("code") == 200:
-                return True, data.get("msg", "ok")
-            reason = f"pushplus code={data.get('code')} msg={data.get('msg')}"
-            _log_alert_failure(title, reason)
-            return False, reason
-    except Exception as exc:
-        reason = f"http error: {exc}"
-        _log_alert_failure(title, reason)
-        return False, reason
+    last_reason = "unknown"
+    for attempt in range(3):
+        req = urllib.request.Request(
+            PUSHPLUS_API,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=20) as resp:
+                body = resp.read().decode("utf-8", "replace")
+                data = json.loads(body)
+                if data.get("code") == 200:
+                    return True, data.get("msg", "ok")
+                last_reason = f"pushplus code={data.get('code')} msg={data.get('msg')}"
+        except Exception as exc:
+            last_reason = f"http error: {exc}"
+        if attempt < 2:
+            import time
+            time.sleep(2.0)
+
+    _log_alert_failure(title, last_reason)
+    return False, last_reason
 
 
 def format_daily_report(summary: dict) -> tuple[str, str]:
