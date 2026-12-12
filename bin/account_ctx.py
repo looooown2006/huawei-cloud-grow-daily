@@ -39,6 +39,28 @@ def load_dotenv(env_path: Path | None = None) -> dict[str, str]:
     return values
 
 
+def _detect_chrome(configured: str) -> str:
+    if configured and Path(configured).exists():
+        return configured
+    import shutil
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ]
+    for c in candidates:
+        if Path(c).exists():
+            return c
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return configured
+
+
 def load_config() -> dict[str, Any]:
     load_dotenv()
     cfg_path = ROOT_DIR / "config.json"
@@ -47,6 +69,7 @@ def load_config() -> dict[str, Any]:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if os.environ.get("CHROME_PATH"):
         cfg["chrome_path"] = os.environ["CHROME_PATH"]
+    cfg["chrome_path"] = _detect_chrome(cfg.get("chrome_path", ""))
     if "USE_PROXY" in os.environ:
         cfg["use_proxy"] = os.environ["USE_PROXY"].strip() in ("1", "true", "True", "yes")
     return cfg

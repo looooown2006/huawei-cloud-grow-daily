@@ -26,10 +26,23 @@ class _MemoryStatusEx(ctypes.Structure):
 
 
 def get_commit_avail_gb() -> float:
-    m = _MemoryStatusEx()
-    m.dwLength = ctypes.sizeof(m)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-    return round(m.ullAvailPageFile / 1e9, 2)
+    if sys.platform == "win32":
+        m = _MemoryStatusEx()
+        m.dwLength = ctypes.sizeof(m)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return round(m.ullAvailPageFile / 1e9, 2)
+    # Linux / macOS fallback via /proc/meminfo
+    meminfo = Path("/proc/meminfo")
+    if meminfo.exists():
+        avail_kb = 0
+        for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(("MemAvailable:", "SwapFree:")):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    avail_kb += int(parts[1])
+        if avail_kb > 0:
+            return round(avail_kb / 1e6, 2)
+    return 99.0
 
 
 def probe_direct(url: str, timeout: int = 12) -> tuple[bool, int | str]:
