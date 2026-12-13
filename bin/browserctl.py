@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -55,6 +56,11 @@ def start_browser(ctx: AccountContext, headless: bool = False, url: str = "about
     ]
     if not ctx.use_proxy:
         args.append("--no-proxy-server")
+    if sys.platform != "win32":
+        # Cloud Linux / container safety: prevent sandbox & /dev/shm crashes
+        args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+        if not headless and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            headless = True
     if headless:
         args.append("--headless=new")
     args.append(url)

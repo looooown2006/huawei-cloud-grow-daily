@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
 
-from account_ctx import AccountContext, get_account_ctx, load_config, now_bj, read_json, today_bj, write_json
+from account_ctx import AccountContext, get_account_ctx, load_config, load_dotenv, now_bj, read_json, today_bj, write_json
 from browserctl import is_running, pin_cookies, start_browser, stop_browser, verify_cookies_db
 import mail_otp
 
@@ -54,11 +55,17 @@ def _handle_mfa_bind_guide(page) -> bool:
     url = page.url or ""
     text = _visible_body_text(page)
     if "loginBindMfa" in url and MFA_GUIDE_RE.search(text):
-        # Tick 30-day checkbox if present
+        # Tick 30-day checkbox if present (never uncheck if already checked)
         for cb_sel in ["input[type='checkbox']", ".checkbox", "text=30天内不再提示", "text=我已了解"]:
             try:
                 loc = page.locator(cb_sel).first
                 if loc.is_visible():
+                    if cb_sel == "input[type='checkbox']":
+                        try:
+                            if loc.is_checked():
+                                break
+                        except Exception:
+                            pass
                     loc.click(timeout=3000)
                     time.sleep(0.5)
                     break
@@ -184,6 +191,106 @@ def _load_credentials(ctx: AccountContext) -> tuple[str | None, str | None, str 
     return lines[0], lines[1], None
 
 
+def save_credentials(ctx: AccountContext, username: str, password: str) -> dict:
+    """Safely save username/password to state*/account-password (never logs or echoes password)."""
+    user_clean = username.strip()
+    pwd_clean = password.strip()
+    if not user_clean or not pwd_clean:
+        return {"ok": False, "error": "username and password must be non-empty"}
+    extra_files = [f.name for f in sorted(ctx.state_dir.glob("*-password")) if f.name != "account-password"]
+    target = ctx.state_dir / "account-password"
+    target.write_text(f"{user_clean}\n{pwd_clean}\n", encoding="utf-8")
+    if sys.platform != "win32":
+        try:
+            os.chmod(target, 0o600)
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "account": ctx.account_id,
+        "username": user_clean,
+        "path": str(target),
+        "ambiguous_files_warning": extra_files,
+    }
+
+
+def _switch_to_email_verification(page) -> bool:
+    """Switch Huawei Cloud secondary verification or OTP login from SMS to Email."""
+    load_dotenv()
+    imap_user = os.environ.get("QQ_IMAP_USER", "").strip()
+    email_domain = "@" + imap_user.split("@", 1)[1] if "@" in imap_user else "@qq.com"
+
+    switched = False
+    # 1. Click '其他验证方式' / '切换验证方式' / '邮箱验证' triggers
+    selectors = [
+        "text=切换验证方式",
+        "text=其他验证方式",
+        "text=使用其他验证方式",
+        "text=邮箱验证",
+        "text=使用邮箱验证",
+        "text=邮箱验证码",
+        "text=安全邮箱",
+    ]
+    if imap_user:
+        selectors.append(f"text={imap_user}")
+    selectors.append(f"text={email_domain}")
+
+    for esel in selectors:
+        try:
+            el = page.locator(esel).first
+            if el.count() > 0 and el.is_visible():
+                el.click(timeout=3000)
+                time.sleep(1.2)
+                switched = True
+        except Exception:
+            continue
+
+    # 2. Check native <select> dropdowns for an email option
+    try:
+        selects = page.locator("select:visible")
+        for i in range(min(selects.count(), 4)):
+            sel = selects.nth(i)
+            opt_val = sel.evaluate(
+                """(s) => {
+                    for (const o of s.options) {
+                        const t = (o.textContent || '') + ' ' + (o.value || '');
+                        if (/邮箱|email|@/i.test(t)) return o.value;
+                    }
+                    return null;
+                }"""
+            )
+            if opt_val is not None:
+                sel.select_option(value=opt_val)
+                time.sleep(1.2)
+                switched = True
+    except Exception:
+        pass
+
+    return switched
+
+
+def _is_grow_actually_logged_in(page, wait_ms: int = 12000) -> bool:
+    """Confirm Grow page is genuinely authenticated (never fooled by guest-mode redirect)."""
+    if "grow.developer.huaweicloud.com" not in (page.url or ""):
+        return False
+    try:
+        page.locator("text=登录/注册查看您的积分, text=已完成 0/1, text=已完成 1/1").first.wait_for(
+            state="visible", timeout=wait_ms
+        )
+    except Exception:
+        time.sleep(3.0)
+    body_txt = _visible_body_text(page)
+    if "登录/注册查看您的积分" in body_txt:
+        return False
+    try:
+        login_a = page.locator("a.js-login")
+        if login_a.count() > 0 and login_a.first.is_visible():
+            return False
+    except Exception:
+        pass
+    return ("已完成 0/1" in body_txt) or ("已完成 1/1" in body_txt)
+
+
 def _log_auto_login(ctx: AccountContext, record: dict) -> None:
     log_file = ctx.logs_dir / f"auto-login-{today_bj()}.jsonl"
     record = {"at": now_bj().isoformat(), **record}
@@ -191,11 +298,11 @@ def _log_auto_login(ctx: AccountContext, record: dict) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def auto_heal(ctx: AccountContext, headless: bool = False) -> dict:
+def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "auto") -> dict:
     """Two-stage self-healing:
     Stage 1 (free): Huawei SSO redirect refresh (never burns daily password-login budget).
-    Stage 2 (guarded): Password login (max 1/day, pauses after 3 consecutive bad_credentials,
-                       skips MFA bind guide, uses QQ IMAP OTP if configured).
+    Stage 2 (guarded): Password or Email-OTP login (max 1/day, pauses after 3 consecutive bad_credentials,
+                       skips MFA bind guide, switches to Email verification + QQ IMAP OTP if configured).
     """
     gate = read_json(ctx.relogin_gate_path, {"last_date": "", "today_count": 0, "consecutive_bad_cred": 0})
     today = today_bj()
@@ -227,16 +334,8 @@ def auto_heal(ctx: AccountContext, headless: bool = False) -> dict:
             try:
                 page.goto(auth_url, wait_until="domcontentloaded", timeout=30000)
                 time.sleep(3.5)
-                if "grow.developer.huaweicloud.com" in (page.url or ""):
-                    try:
-                        page.locator("text=登录/注册查看您的积分, text=已完成 0/1, text=已完成 1/1").first.wait_for(
-                            state="visible", timeout=15000
-                        )
-                    except Exception:
-                        time.sleep(4.0)
-                    body_txt = _visible_body_text(page)
-                    if "登录/注册查看您的积分" not in body_txt and ("已完成 0/1" in body_txt or "已完成 1/1" in body_txt):
-                        sso_ok = True
+                if _is_grow_actually_logged_in(page, wait_ms=15000):
+                    sso_ok = True
             except Exception as exc:
                 last_reason = f"sso_probe_error: {exc}"
 
@@ -260,7 +359,16 @@ def auto_heal(ctx: AccountContext, headless: bool = False) -> dict:
             return res
 
         username, password, cred_err = _load_credentials(ctx)
-        if cred_err or not username or not password:
+        if login_mode == "email":
+            load_dotenv()
+            email_addr = os.environ.get("QQ_IMAP_USER", "").strip()
+            if not email_addr and username and "@" in username:
+                email_addr = username
+            if not email_addr or not mail_otp.is_configured():
+                res = {"ok": False, "reason": "email_login_requires_qq_imap_config", "needs_human": True}
+                _log_auto_login(ctx, res)
+                return res
+        elif cred_err or not username or not password:
             res = {"ok": False, "reason": cred_err or "cred_file_read=false", "needs_human": True}
             _log_auto_login(ctx, res)
             return res
@@ -279,55 +387,98 @@ def auto_heal(ctx: AccountContext, headless: bool = False) -> dict:
                     page.goto(auth_url, wait_until="domcontentloaded", timeout=30000)
                     time.sleep(3.5)
 
-                    # Already redirected back to Grow via active SSO!
+                    # Check if genuinely logged in; if bounced to Grow guest mode, click Grow's login button
                     if "grow.developer.huaweicloud.com" in (page.url or ""):
-                        gate["consecutive_bad_cred"] = 0
-                        write_json(ctx.relogin_gate_path, gate)
-                        succeeded = True
-                        last_reason = "already_logged_in"
-                        break
+                        if _is_grow_actually_logged_in(page, wait_ms=12000):
+                            gate["consecutive_bad_cred"] = 0
+                            write_json(ctx.relogin_gate_path, gate)
+                            succeeded = True
+                            last_reason = "already_logged_in"
+                            break
+                        clicked_login = False
+                        for lsel in ["a.js-login", "text=登录/注册查看您的积分", "a:has-text('登录')", "button:has-text('登录')"]:
+                            try:
+                                lbtn = page.locator(lsel).first
+                                if lbtn.count() > 0 and lbtn.is_visible():
+                                    lbtn.click(timeout=5000)
+                                    time.sleep(4.0)
+                                    clicked_login = True
+                                    break
+                            except Exception:
+                                continue
+                        if not clicked_login or "grow.developer.huaweicloud.com" in (page.url or ""):
+                            page.goto("https://auth.huaweicloud.com/authui/login.html", wait_until="domcontentloaded", timeout=30000)
+                            time.sleep(3.5)
 
-                    # Switch to password login tab if QR tab is shown
-                    for tab_sel in ["text=账号密码登录", "text=密码登录", "text=华为账号登录"]:
-                        try:
-                            tloc = page.locator(tab_sel).first
-                            if tloc.count() > 0 and tloc.is_visible():
-                                tloc.click(timeout=3000)
-                                time.sleep(1.0)
-                                break
-                        except Exception:
-                            continue
-
-                    # Fill username & password (in-memory only)
-                    user_inp = page.locator("input[type='text']:visible, input[name*='user']:visible, input[placeholder*='账号']:visible, input[placeholder*='手机']:visible").first
                     pwd_inp = page.locator("input[type='password']:visible").first
-                    user_inp.wait_for(state="visible", timeout=12000)
-                    user_inp.fill(username)
-                    pwd_inp.fill(password)
+                    if login_mode == "email":
+                        # Switch to email / verification-code login tab
+                        for tab_sel in ["text=邮箱登录", "text=验证码登录", "text=短信/邮箱登录", "text=邮箱验证码登录"]:
+                            try:
+                                tloc = page.locator(tab_sel).first
+                                if tloc.count() > 0 and tloc.is_visible():
+                                    tloc.click(timeout=3000)
+                                    time.sleep(1.2)
+                                    break
+                            except Exception:
+                                continue
+                        _switch_to_email_verification(page)
+                        email_inp = page.locator(
+                            "input[placeholder*='邮箱']:visible, input[type='email']:visible, input[type='text']:visible"
+                        ).first
+                        email_inp.wait_for(state="visible", timeout=12000)
+                        email_inp.fill(email_addr)
+                        send_ts = time.time()
+                        get_btn = page.locator("text=获取验证码, button:has-text('获取验证码')").first
+                        get_btn.wait_for(state="visible", timeout=8000)
+                        get_btn.click(timeout=5000)
+                        code = mail_otp.fetch_huawei_otp(send_ts, timeout_sec=75)
+                        if not code:
+                            res = {"ok": False, "reason": "email_otp_timeout", "needs_human": True}
+                            _log_auto_login(ctx, res)
+                            return res
+                        otp_inp = page.locator("input[placeholder*='验证码']:visible, input[name*='code']:visible").first
+                        otp_inp.wait_for(state="visible", timeout=8000)
+                        otp_inp.fill(code)
+                        submit = page.locator("#btn_submit, button:has-text('登录'):visible, div.btnDiv:has-text('登录'):visible").first
+                        submit.click(timeout=5000)
+                        time.sleep(4)
+                    else:
+                        # Switch to password login tab if QR tab is shown
+                        for tab_sel in ["text=账号密码登录", "text=密码登录", "text=华为账号登录"]:
+                            try:
+                                tloc = page.locator(tab_sel).first
+                                if tloc.count() > 0 and tloc.is_visible():
+                                    tloc.click(timeout=3000)
+                                    time.sleep(1.0)
+                                    break
+                            except Exception:
+                                continue
 
-                    submit = page.locator("#btn_submit, button:has-text('登录'):visible, div.btnDiv:has-text('登录'):visible").first
-                    submit.click(timeout=5000)
-                    time.sleep(4)
+                        # Fill username & password (in-memory only)
+                        user_inp = page.locator(
+                            "input[type='text']:visible, input[name*='user']:visible, input[placeholder*='账号']:visible, input[placeholder*='手机']:visible, input[placeholder*='邮箱']:visible"
+                        ).first
+                        pwd_inp = page.locator("input[type='password']:visible").first
+                        user_inp.wait_for(state="visible", timeout=12000)
+                        user_inp.fill(username)
+                        pwd_inp.fill(password)
+
+                        submit = page.locator("#btn_submit, button:has-text('登录'):visible, div.btnDiv:has-text('登录'):visible").first
+                        submit.click(timeout=5000)
+                        time.sleep(4)
 
                     # Check MFA binding guide first (NOT a real verification wall!)
                     if _handle_mfa_bind_guide(page):
                         mfa_guide_skipped = True
                         time.sleep(3)
 
-                    # If email verification is available and QQ IMAP is configured, auto-complete email OTP
+                    # If security verification wall appears and QQ IMAP is configured, switch to email verification & auto-complete OTP
                     text = _visible_body_text(page)
                     if (_has_visible_risk_wall(page) or (REAL_MFA_WALL_RE.search(text) and LOGIN_URL_RE.search(page.url or ""))):
                         email_otp_done = False
                         if mail_otp.is_configured():
-                            # Try switching to email verification if option exists
-                            for esel in ["text=邮箱验证", "text=使用邮箱验证", "text=其他验证方式", "text=287275759@qq.com", "text=@qq.com"]:
-                                try:
-                                    el = page.locator(esel).first
-                                    if el.count() > 0 and el.is_visible():
-                                        el.click(timeout=3000)
-                                        time.sleep(1.5)
-                                except Exception:
-                                    continue
+                            _switch_to_email_verification(page)
                             send_ts = time.time()
                             get_btn = page.locator("text=获取验证码, button:has-text('获取验证码')").first
                             if get_btn.count() > 0 and get_btn.is_visible():
@@ -336,10 +487,15 @@ def auto_heal(ctx: AccountContext, headless: bool = False) -> dict:
                                 if code:
                                     otp_inp = page.locator("input[placeholder*='验证码']:visible, input[type='text']:visible").first
                                     otp_inp.fill(code)
-                                    ok_btn = page.locator("button:has-text('确定'):visible, button:has-text('验证'):visible, button:has-text('下一步'):visible, div.btnDiv:has-text('确定'):visible").first
+                                    ok_btn = page.locator(
+                                        "button:has-text('确定'):visible, button:has-text('验证'):visible, button:has-text('下一步'):visible, div.btnDiv:has-text('确定'):visible"
+                                    ).first
                                     if ok_btn.count() > 0 and ok_btn.is_visible():
                                         ok_btn.click(timeout=5000)
                                         time.sleep(4)
+                                        if _handle_mfa_bind_guide(page):
+                                            mfa_guide_skipped = True
+                                            time.sleep(3)
                                         email_otp_done = True
 
                         if not email_otp_done:
@@ -367,15 +523,16 @@ def auto_heal(ctx: AccountContext, headless: bool = False) -> dict:
                         _log_auto_login(ctx, res)
                         return res
 
-                    # Wait for redirect back to grow.developer.huaweicloud.com
-                    deadline = time.time() + 18
+                    # Wait for redirect back to grow.developer.huaweicloud.com & verify real login
+                    deadline = time.time() + 20
                     while time.time() < deadline:
                         if "grow.developer.huaweicloud.com" in (page.url or ""):
-                            gate["consecutive_bad_cred"] = 0
-                            write_json(ctx.relogin_gate_path, gate)
-                            succeeded = True
-                            last_reason = "password_login_ok"
-                            break
+                            if _is_grow_actually_logged_in(page, wait_ms=10000):
+                                gate["consecutive_bad_cred"] = 0
+                                write_json(ctx.relogin_gate_path, gate)
+                                succeeded = True
+                                last_reason = "email_login_ok" if login_mode == "email" else "password_login_ok"
+                                break
                         if _handle_mfa_bind_guide(page):
                             mfa_guide_skipped = True
                         time.sleep(1)
@@ -440,6 +597,7 @@ def main() -> int:
     mode.add_argument("--auto-heal", action="store_true")
     mode.add_argument("--interactive", action="store_true")
     parser.add_argument("--headless", action="store_true", help="Run headless (default is visible --show)")
+    parser.add_argument("--login-mode", choices=["auto", "password", "email"], default="auto", help="Auto-heal login mode")
     args = parser.parse_args()
 
     ctx = get_account_ctx(args.account)
@@ -449,7 +607,7 @@ def main() -> int:
         return 0 if res.get("logged_in") else 2
 
     if args.auto_heal:
-        res = auto_heal(ctx, headless=args.headless)
+        res = auto_heal(ctx, headless=args.headless, login_mode=args.login_mode)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 2
 

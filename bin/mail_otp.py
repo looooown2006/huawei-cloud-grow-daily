@@ -78,7 +78,7 @@ def fetch_huawei_otp(since_ts: float, timeout_sec: int = 75) -> str | None:
                             tt = imaplib.Internaldate2tuple(raw_meta)
                             if tt:
                                 msg_ts = time.mktime(tt)
-                                if msg_ts < since_ts - 30:
+                                if msg_ts < since_ts - 60:
                                     continue
                         except Exception:
                             pass
@@ -87,10 +87,13 @@ def fetch_huawei_otp(since_ts: float, timeout_sec: int = 75) -> str | None:
                         frm = _decode_str(msg.get("From"))
                         if not any(k in (subj + frm).lower() for k in ("huawei", "华为", "验证码", "verification")):
                             continue
-                        body = _extract_body(msg)
-                        m = re.search(r"(?:验证码|code)[^\d]{0,20}(\d{6})", body, re.I)
+                        raw_body = _extract_body(msg)
+                        # Strip style/script/HTML tags so CSS hex colors (#123456) never false-match 6-digit OTP
+                        body = re.sub(r"<(style|script)[^>]*>.*?</\1>", " ", raw_body, flags=re.I | re.S)
+                        body = re.sub(r"<[^>]+>", " ", body)
+                        m = re.search(r"(?:验证码|校验码|verification\s*code|code)[^\d]{0,20}(\d{6})", body, re.I)
                         if not m:
-                            m = re.search(r"\b(\d{6})\b", body)
+                            m = re.search(r"(?<!\d)(\d{6})(?!\d)", body)
                         if m:
                             return m.group(1)
         except Exception:

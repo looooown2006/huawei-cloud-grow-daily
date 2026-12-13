@@ -210,6 +210,138 @@ def _step_checkin(page, grow_url: str) -> str:
     return "failed"
 
 
+def _tick_agreement_checkboxes(page) -> bool:
+    """Safely check visible unchecked agreement checkboxes (never unchecks an already-checked box)."""
+    ticked = False
+    try:
+        cbs = page.locator("input[type='checkbox']")
+        for i in range(min(cbs.count(), 8)):
+            cb = cbs.nth(i)
+            try:
+                if cb.is_visible() and not cb.is_checked():
+                    cb.click(force=True, timeout=3000)
+                    time.sleep(0.6)
+                    ticked = True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    if not ticked:
+        for lbl_sel in [
+            "label:has-text('我已阅读并同意')",
+            "label:has-text('阅读并同意')",
+            "label:has-text('同意协议')",
+            "text=我已阅读并同意",
+            ".ti-checkbox",
+            ".el-checkbox__inner",
+        ]:
+            try:
+                loc = page.locator(lbl_sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    # Avoid toggling if wrapped input is already checked
+                    already = False
+                    try:
+                        inp = loc.locator("input[type='checkbox']").first
+                        if inp.count() > 0 and inp.is_checked():
+                            already = True
+                    except Exception:
+                        pass
+                    if not already:
+                        loc.click(timeout=3000)
+                        time.sleep(0.6)
+                        ticked = True
+                    break
+            except Exception:
+                continue
+    return ticked
+
+
+def _enter_free_trial_workspace(page) -> bool:
+    """Strict ordered flow for DevSpace & Cloud Practice:
+    1) Dismiss #ecoDevUserProtocol
+    2) Select 免费体验版 / 体验版 / 免费版 (never paid tiers)
+    3) Tick agreement checkbox (同意协议)
+    4) Click 进入 / 立即体验 / 同意并继续 / 确认进入
+    5) Handle secondary AK/SK or protocol confirmation dialogs
+    """
+    _dismiss_eco_protocol(page)
+    entered = False
+
+    # Step 1: Select free trial tier (never select paid tiers)
+    for tier_sel in [
+        "text=免费体验版",
+        "button:has-text('免费体验版')",
+        "div:has-text('免费体验版')",
+        "text=体验版",
+        "button:has-text('体验版')",
+        "text=免费版",
+    ]:
+        try:
+            loc = page.locator(tier_sel).first
+            if loc.count() > 0 and loc.is_visible():
+                txt = (loc.inner_text(timeout=2000) or "").strip()
+                if len(txt) < 120 and not any(bad in txt for bad in ("付费", "按需", "包年", "包月", "元/")):
+                    loc.click(timeout=4000)
+                    time.sleep(1.5)
+                    break
+        except Exception:
+            continue
+
+    # Step 2: Tick agreement checkbox(es) BEFORE clicking Enter
+    _tick_agreement_checkboxes(page)
+
+    # Step 3: Click Enter / Launch button
+    for enter_sel in [
+        "button:has-text('同意并继续')",
+        "button:has-text('立即体验')",
+        "a:has-text('立即体验')",
+        "button:has-text('进入工作台')",
+        "button:has-text('进入开发环境')",
+        "button:has-text('进入作业中心')",
+        "button:has-text('进入')",
+        "a:has-text('进入')",
+        "button:has-text('确认进入')",
+        "button:has-text('开始体验')",
+        "button:has-text('确定')",
+    ]:
+        try:
+            loc = page.locator(enter_sel).first
+            if loc.count() > 0 and loc.is_visible():
+                disabled = loc.get_attribute("disabled")
+                cls = (loc.get_attribute("class") or "").lower()
+                if disabled is not None or "disabled" in cls:
+                    _tick_agreement_checkboxes(page)
+                    time.sleep(0.8)
+                loc.click(timeout=6000)
+                time.sleep(3.5)
+                entered = True
+                break
+        except Exception:
+            continue
+
+    # Step 4: Handle secondary AK/SK authorization / protocol modal if it pops up after entering
+    _dismiss_eco_protocol(page)
+    _tick_agreement_checkboxes(page)
+    for ak_sel in [
+        "button:has-text('同意并授权')",
+        "button:has-text('同意并继续')",
+        "button:has-text('同意')",
+        "button:has-text('授权')",
+        "button:has-text('我知道了')",
+        "button:has-text('确定')",
+    ]:
+        try:
+            loc = page.locator(ak_sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click(timeout=4000)
+                time.sleep(2.5)
+                entered = True
+        except Exception:
+            continue
+
+    return entered
+
+
 def _step_devspace(context, page, grow_url: str) -> str:
     if not _goto_grow(page, grow_url):
         return "needs_login"
@@ -225,26 +357,25 @@ def _step_devspace(context, page, grow_url: str) -> str:
         except Exception:
             pass
         time.sleep(3.0)
+        if LOGIN_URL_RE.search(work_page.url or ""):
+            return "needs_login"
 
-        for sel in [
-            "a:has-text('进入')",
-            "button:has-text('进入')",
-            "text=体验版",
-            "input[type='checkbox']",
-            "button:has-text('同意并继续')",
-            "button:has-text('立即体验')",
-            "button:has-text('确定')",
-        ]:
-            try:
-                loc = work_page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
-                    loc.click(timeout=5000)
-                    time.sleep(3.0)
-            except Exception:
-                continue
+        before_pages = len(context.pages)
+        _enter_free_trial_workspace(work_page)
+        active = context.pages[-1] if len(context.pages) > before_pages else work_page
+        if active != work_page:
+            time.sleep(3.0)
+            _enter_free_trial_workspace(active)
+        if LOGIN_URL_RE.search(active.url or ""):
+            return "needs_login"
 
-        # Stay > 60s in DevSpace
+        # Stay > 60s in DevSpace workspace
         time.sleep(65.0)
+        if active != work_page:
+            try:
+                active.close()
+            except Exception:
+                pass
         return "ok"
     except Exception:
         return "failed"
@@ -256,7 +387,9 @@ def _step_devspace(context, page, grow_url: str) -> str:
 
 
 def _discover_harmony_cases(page) -> list[str]:
-    page.goto("https://harmonybp.developer.huaweicloud.com/cases", wait_until="domcontentloaded", timeout=35000)
+    cfg = load_config()
+    cases_url = cfg.get("harmony_cases_url", "https://harmonybp.developer.huaweicloud.com/cases")
+    page.goto(cases_url, wait_until="domcontentloaded", timeout=35000)
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
@@ -286,7 +419,10 @@ def _step_harmony_browse(context, page, grow_url: str) -> str:
         if not cases:
             return "failed"
         work_page.goto(cases[0], wait_until="domcontentloaded", timeout=30000)
-        time.sleep(35.0)
+        time.sleep(2.0)
+        if LOGIN_URL_RE.search(work_page.url or ""):
+            return "needs_login"
+        time.sleep(33.0)
         return "ok"
     except Exception:
         return "failed"
@@ -436,7 +572,7 @@ def _step_harmony_star(ctx: AccountContext, context, page, grow_url: str) -> tup
     candidates: list[str] = []
     try:
         cases = _discover_harmony_cases(work_page)
-        for case_url in cases[:6]:
+        for case_url in cases[:30]:
             try:
                 work_page.goto(case_url, wait_until="domcontentloaded", timeout=25000)
                 time.sleep(2.5)
@@ -576,76 +712,81 @@ def _step_agent_issue(ctx: AccountContext, context, page, grow_url: str, agent_u
         candidates = _discover_gitcode_links(work_page)
         if not candidates:
             return "failed"
-        repo = candidates[0]
-        new_issue_url = f"{repo}/issues/new"
-        work_page.goto(new_issue_url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(5.0)
-        _dismiss_atomgit_guide(work_page)
-        text = _visible_body_text(work_page)
-        if "登录" in text and "注册" in text and "Issue" not in text:
-            return "needs_login"
 
-        # Handle repos that disable blank issues and show a template chooser
-        if "Issue 模板" in text or "空白issue模板" in text or "模板" in text:
-            for tsel in [
-                "a:has-text('使用模板')",
-                "button:has-text('使用模板')",
-                "a[href*='template=']",
-                "button:has-text('开始')",
-                "a:has-text('新建')",
-            ]:
+        for repo in candidates[:4]:
+            try:
+                new_issue_url = f"{repo}/issues/new"
+                work_page.goto(new_issue_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(5.0)
+                _dismiss_atomgit_guide(work_page)
+                text = _visible_body_text(work_page)
+                if "登录" in text and "注册" in text and "Issue" not in text:
+                    return "needs_login"
+
+                # Handle repos that disable blank issues and show a template chooser
+                if "Issue 模板" in text or "空白issue模板" in text or "模板" in text:
+                    for tsel in [
+                        "a:has-text('使用模板')",
+                        "button:has-text('使用模板')",
+                        "a[href*='template=']",
+                        "button:has-text('开始')",
+                        "a:has-text('新建')",
+                    ]:
+                        try:
+                            tbtn = work_page.locator(tsel).first
+                            if tbtn.count() > 0 and tbtn.is_visible():
+                                tbtn.click(timeout=5000)
+                                time.sleep(4.0)
+                                break
+                        except Exception:
+                            continue
+
+                title_inp = work_page.locator("input[placeholder*='Issue 标题'], input[placeholder*='标题'], input[name='title']").first
+                title_inp.wait_for(state="visible", timeout=15000)
+                # Wait for AtomGit SSR hydration & lazy Markdown editor to replace skeleton fallback
                 try:
-                    tbtn = work_page.locator(tsel).first
-                    if tbtn.count() > 0 and tbtn.is_visible():
-                        tbtn.click(timeout=5000)
-                        time.sleep(4.0)
-                        break
+                    work_page.locator(".markdown-editor-fallback").wait_for(state="hidden", timeout=20000)
                 except Exception:
+                    time.sleep(5.0)
+                time.sleep(1.5)
+                title_inp.click(timeout=5000)
+                title_inp.fill(template[0])
+
+                # Fill hydrated Markdown editor
+                ed = work_page.locator("textarea:visible, [contenteditable='true']:visible, .cm-content:visible, .ProseMirror:visible").first
+                try:
+                    ed.wait_for(state="visible", timeout=10000)
+                    ed.click(timeout=3000)
+                    tag = ed.evaluate("e => e.tagName")
+                    if tag == "TEXTAREA":
+                        ed.fill(template[1])
+                    else:
+                        work_page.keyboard.insert_text(template[1])
+                except Exception:
+                    pass
+
+                submit = work_page.locator(
+                    "button:has-text('新建 Issue'):not([disabled]), button:has-text('创建 Issue'):not([disabled]), button:has-text('提交'):not([disabled])"
+                ).first
+                submit.wait_for(state="visible", timeout=10000)
+                submit.click(timeout=5000)
+                time.sleep(5.0)
+
+                # Verify navigation away from /issues/new
+                if "/issues/new" in (work_page.url or ""):
                     continue
 
-        title_inp = work_page.locator("input[placeholder*='Issue 标题'], input[placeholder*='标题'], input[name='title']").first
-        title_inp.wait_for(state="visible", timeout=15000)
-        # Wait for AtomGit SSR hydration & lazy Markdown editor to replace skeleton fallback
-        try:
-            work_page.locator(".markdown-editor-fallback").wait_for(state="hidden", timeout=20000)
-        except Exception:
-            time.sleep(5.0)
-        time.sleep(1.5)
-        title_inp.click(timeout=5000)
-        title_inp.fill(template[0])
-
-        # Fill hydrated Markdown editor
-        ed = work_page.locator("textarea:visible, [contenteditable='true']:visible, .cm-content:visible, .ProseMirror:visible").first
-        try:
-            ed.wait_for(state="visible", timeout=10000)
-            ed.click(timeout=3000)
-            tag = ed.evaluate("e => e.tagName")
-            if tag == "TEXTAREA":
-                ed.fill(template[1])
-            else:
-                work_page.keyboard.insert_text(template[1])
-        except Exception:
-            pass
-
-        submit = work_page.locator(
-            "button:has-text('新建 Issue'):not([disabled]), button:has-text('创建 Issue'):not([disabled]), button:has-text('提交'):not([disabled])"
-        ).first
-        submit.wait_for(state="visible", timeout=10000)
-        submit.click(timeout=5000)
-        time.sleep(5.0)
-
-        # Verify navigation away from /issues/new
-        if "/issues/new" in (work_page.url or ""):
-            return "failed"
-
-        issue_ledger.setdefault("submitted", []).append({
-            "date": today_bj(),
-            "repo": repo,
-            "title": template[0],
-            "url": work_page.url,
-        })
-        write_json(ctx.issue_ledger_path, issue_ledger)
-        return "ok"
+                issue_ledger.setdefault("submitted", []).append({
+                    "date": today_bj(),
+                    "repo": repo,
+                    "title": template[0],
+                    "url": work_page.url,
+                })
+                write_json(ctx.issue_ledger_path, issue_ledger)
+                return "ok"
+            except Exception:
+                continue
+        return "failed"
     except Exception:
         return "failed"
     finally:
@@ -670,11 +811,13 @@ def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: st
     try:
         cases = _discover_harmony_cases(work_page)
         chosen_url = ""
-        for case_url in cases[:10]:
+        for case_url in cases[:30]:
             if case_url in recent_urls:
                 continue
             work_page.goto(case_url, wait_until="domcontentloaded", timeout=30000)
             time.sleep(3.5)
+            if LOGIN_URL_RE.search(work_page.url or ""):
+                return "needs_login"
             body_text = _visible_body_text(work_page)
             # Zero-spend guard: NEVER select a case requiring paid cloud resources
             if any(k in body_text for k in ("需要付费", "付费开通", "费用预估", "按需购买")):
@@ -689,15 +832,39 @@ def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: st
         cloud_btn.wait_for(state="visible", timeout=10000)
         before_pages = len(context.pages)
         cloud_btn.click(timeout=5000)
-        time.sleep(6.0)
+        time.sleep(5.0)
         active = context.pages[-1] if len(context.pages) > before_pages else work_page
 
-        # If redirected into 作业中心 (/cloud/...), click free creation/build actions
-        if "/cloud" in (active.url or ""):
+        if LOGIN_URL_RE.search(active.url or ""):
+            return "needs_login"
+
+        # Ordered free-trial flow: select 免费体验版 -> tick 同意协议 -> click 进入 -> handle AK/SK/protocol
+        before_enter_pages = len(context.pages)
+        _enter_free_trial_workspace(active)
+        if len(context.pages) > before_enter_pages:
+            active = context.pages[-1]
+            time.sleep(4.0)
+            _enter_free_trial_workspace(active)
+
+        if LOGIN_URL_RE.search(active.url or ""):
+            return "needs_login"
+
+        # Verify zero-spend guard didn't land on a billing/checkout page
+        active_text = _visible_body_text(active)
+        if any(k in active_text for k in ("立即支付", "确认付款", "待支付订单")):
+            return "failed"
+
+        # If in 作业中心 / DevSpace / CloudIDE, trigger free creation / git pull / build actions
+        active_url = active.url or ""
+        in_workspace = any(k in active_url.lower() for k in ("/cloud", "devstation", "cloudide", "codearts", "workspace")) or any(
+            k in active_text for k in ("作业中心", "创建项目", "开始实践", "开发环境", "编译", "构建", "工作台")
+        )
+        if in_workspace:
             for action_sel in [
                 "button:has-text('立即创建')",
                 "button:has-text('创建项目')",
                 "button:has-text('开始实践')",
+                "button:has-text('拉取代码')",
                 "button:has-text('编译')",
                 "button:has-text('构建')",
             ]:
@@ -708,6 +875,7 @@ def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: st
                         time.sleep(5.0)
                 except Exception:
                     continue
+            time.sleep(10.0)
             ledger.setdefault("records", []).append({"date": today_bj(), "url": chosen_url})
             write_json(ctx.practice_ledger_path, ledger)
             if active != work_page:

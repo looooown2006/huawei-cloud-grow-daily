@@ -16,7 +16,9 @@ Always prefer the unified JSON CLI `bin/growctl.py` from the project root (`C:\U
 | Run full daily workflow (canonical `daily.ps1`) | `python bin/growctl.py run --mode main` |
 | Force re-run when today is already `OK` | `python bin/growctl.py run --mode main --force` |
 | Run idempotent retry layer | `python bin/growctl.py run --mode retry` |
-| Run two-stage login self-heal (free SSO -> guarded password) | `python bin/growctl.py heal --account 1` |
+| Run Layer-3 read-only watchdog (Linux crontab 09:00) | `python bin/growctl.py watchdog` |
+| Save Huawei Cloud username/password safely | `python bin/growctl.py set-creds --account 1 --username <user> --password-env HW_PWD` |
+| Run two-stage login self-heal (SSO -> password/email + IMAP OTP) | `python bin/growctl.py heal --account 1 [--login-mode auto\|password\|email]` |
 | Run/debug a single task step | `python bin/growctl.py step <checkin\|devspace\|harmony_browse\|harmony_star\|agent_star\|agent_issue\|cloud_practice>` |
 | Verify PushPlus alert pipeline | `python bin/growctl.py test-alert` |
 | Verify QQ Mail IMAP OTP connection | `python bin/growctl.py test-imap` |

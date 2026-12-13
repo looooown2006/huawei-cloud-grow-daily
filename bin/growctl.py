@@ -283,12 +283,90 @@ def cmd_run(args) -> int:
 
 
 def cmd_heal(args) -> int:
-    cmd = [sys.executable, str(BIN_DIR / "login_ctl.py"), "--account", args.account, "--auto-heal"]
+    cmd = [
+        sys.executable,
+        str(BIN_DIR / "login_ctl.py"),
+        "--account",
+        args.account,
+        "--auto-heal",
+        "--login-mode",
+        args.login_mode,
+    ]
     if args.headless:
         cmd.append("--headless")
     rc, out, err = run_utf8(cmd, timeout=180)
     print(out.strip() or json.dumps({"ok": rc == 0, "stderr": err.strip()}, ensure_ascii=False))
     return rc
+
+
+def cmd_set_creds(args) -> int:
+    """Safely save account username & password to state*/account-password (never prints password)."""
+    import getpass
+    from login_ctl import save_credentials
+
+    ctx = get_account_ctx(args.account)
+    pwd = args.password
+    if not pwd and args.password_env:
+        pwd = os.environ.get(args.password_env, "")
+    if not pwd:
+        if sys.stdin.isatty():
+            pwd = getpass.getpass("Huawei Cloud password: ")
+        else:
+            pwd = sys.stdin.readline().strip()
+    res = save_credentials(ctx, args.username, pwd or "")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_watchdog(_args) -> int:
+    """Layer-3 read-only watchdog (cross-platform, for Linux crontab & Windows parity).
+
+    Alerts ONLY on 3 conditions:
+    1) No summary for today
+    2) Today's summary result != OK
+    3) Heartbeat RUNNING stale > 60 min (stuck process)
+    Defers cleanly if .daily.lock is active and < 30 min old.
+    """
+    import time
+
+    today = today_bj()
+    lock_dir = ROOT_DIR / ".daily.lock"
+    if lock_dir.exists():
+        age_min = (time.time() - lock_dir.stat().st_mtime) / 60.0
+        if age_min < 30:
+            print(json.dumps({"ok": True, "deferred": True, "reason": f"lock_active_{age_min:.1f}m"}, ensure_ascii=False))
+            return 0
+
+    summary_path = ROOT_DIR / "reports" / "daily-summary.json"
+    hb_path = ROOT_DIR / "state" / "heartbeat.json"
+    summary = read_json(summary_path, None)
+    hb = read_json(hb_path, None)
+
+    issues: list[str] = []
+    if not summary or summary.get("date") != today:
+        issues.append(f"今日 ({today}) 无运行记录，主跑与补跑可能均未执行")
+    elif summary.get("result") != "OK":
+        issues.append(
+            f"今日运行结果异常：{summary.get('result')} (exit={summary.get('exit')})，需要处理：{summary.get('needs_human') or '查看日志'}"
+        )
+
+    if hb and hb.get("status") == "RUNNING" and hb_path.exists():
+        hb_age = (time.time() - hb_path.stat().st_mtime) / 60.0
+        if hb_age > 60:
+            issues.append(f"心跳停留在 RUNNING 超过 {hb_age:.0f} 分钟，进程可能卡死")
+
+    if not issues:
+        print(json.dumps({"ok": True, "date": today, "alert_sent": False}, ensure_ascii=False))
+        return 0
+
+    title = f"华为云成长中心 · 兜底告警 ({today})"
+    content = "\n".join(["检测到以下异常：", *[f"- {i}" for i in issues]])
+    rc, out, err = run_utf8(
+        [sys.executable, str(BIN_DIR / "notify.py"), "--title", title, "--content", content],
+        timeout=45,
+    )
+    print(json.dumps({"ok": False, "date": today, "issues": issues, "alert_sent": rc == 0, "notify_out": out.strip() or err.strip()}, ensure_ascii=False, indent=2))
+    return 10 if rc == 0 else 40
 
 
 def cmd_step(args) -> int:
@@ -315,16 +393,24 @@ def main() -> int:
 
     sub.add_parser("status", help="Instant 0s read-only snapshot (no browser launch)")
     sub.add_parser("doctor", help="Full live read-only diagnostics")
+    sub.add_parser("watchdog", help="Layer-3 read-only watchdog (alerts only if missed/failed/stuck)")
     sub.add_parser("test-imap", help="Verify QQ Mail IMAP SSL credentials")
     sub.add_parser("test-alert", help="Send PushPlus test notification")
+
+    p_creds = sub.add_parser("set-creds", help="Safely save account username/password to state*/account-password")
+    p_creds.add_argument("--account", default="1")
+    p_creds.add_argument("--username", required=True)
+    p_creds.add_argument("--password", help="Password (prefer --password-env or stdin on shared hosts)")
+    p_creds.add_argument("--password-env", help="Read password from environment variable")
 
     p_run = sub.add_parser("run", help="Run daily orchestration via canonical daily.ps1")
     p_run.add_argument("--mode", choices=["main", "retry"], default="main")
     p_run.add_argument("--force", action="store_true", help="Run even if today is already OK")
 
-    p_heal = sub.add_parser("heal", help="Run two-stage auto-heal (free SSO refresh -> guarded password + IMAP OTP)")
+    p_heal = sub.add_parser("heal", help="Run two-stage auto-heal (free SSO refresh -> guarded password/email + IMAP OTP)")
     p_heal.add_argument("--account", default="1")
     p_heal.add_argument("--headless", action="store_true")
+    p_heal.add_argument("--login-mode", choices=["auto", "password", "email"], default="auto")
 
     p_step = sub.add_parser("step", help="Run a single task step with automatic browser start & CDP finalize")
     p_step.add_argument("name", choices=["checkin", "devspace", "harmony_browse", "harmony_star", "agent_star", "agent_issue", "cloud_practice"])
@@ -334,6 +420,8 @@ def main() -> int:
     dispatch = {
         "status": cmd_status,
         "doctor": cmd_doctor,
+        "watchdog": cmd_watchdog,
+        "set-creds": cmd_set_creds,
         "test-imap": cmd_test_imap,
         "test-alert": cmd_test_alert,
         "run": cmd_run,

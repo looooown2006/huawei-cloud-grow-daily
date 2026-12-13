@@ -6,7 +6,7 @@
   1. Orchestration: `bin/daily.ps1` (exit `0/10/20/40/50`)
   2. Execution: `bin/run-account.ps1` (exit `0/2/3`)
   3. Atomic tools: `bin/*.py` (stateless actions; zero hardcoded CDP ports — always resolve via `bin/account_ctx.py`)
-- **Operator CLI**: Use `python bin/growctl.py <status|doctor|run|step|heal|test-imap|test-alert>` for structured JSON output.
+- **Operator CLI**: Use `python bin/growctl.py <status|doctor|watchdog|set-creds|run|step|heal|test-imap|test-alert>` for structured JSON output.
 
 ## Hard Safety Boundaries (NEVER VIOLATE)
 1. **No forceful browser kills**: NEVER run `pkill`, `kill -9`, or `taskkill /F /IM chrome.exe`. Always close Chrome via CDP `Browser.close` (`python bin/browserctl.py finalize --account <N>`).
