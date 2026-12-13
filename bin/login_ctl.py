@@ -444,10 +444,16 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                         otp_inp = page.locator("input[placeholder*='验证码']:visible, input[name*='code']:visible").first
                         otp_inp.wait_for(state="visible", timeout=8000)
                         otp_inp.fill(code)
-                        submit = page.locator(
-                            "span.hwid-text-container:text-is('登录'):visible, #btn_submit:visible, button:text-is('登录'):visible, div.btnDiv:text-is('登录'):visible"
-                        ).first
-                        submit.click(timeout=5000)
+                        submit = (
+                            page.locator("span.hwid-text-container, button, div.btnDiv, #btn_submit")
+                            .filter(has_text=re.compile(r"^\s*登录\s*$"))
+                            .locator("visible=true")
+                            .first
+                        )
+                        if submit.count() > 0:
+                            submit.click(timeout=5000)
+                        else:
+                            pwd_inp.press("Enter")
                         time.sleep(4)
                     else:
                         # Switch to password login tab if QR tab is shown
@@ -473,10 +479,16 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                         pwd_inp.fill(password)
                         time.sleep(0.8)
 
-                        submit = page.locator(
-                            "span.hwid-text-container:text-is('登录'):visible, #btn_submit:visible, button:text-is('登录'):visible, div.btnDiv:text-is('登录'):visible"
-                        ).first
-                        submit.click(timeout=5000)
+                        submit = (
+                            page.locator("span.hwid-text-container, button, div.btnDiv, #btn_submit")
+                            .filter(has_text=re.compile(r"^\s*登录\s*$"))
+                            .locator("visible=true")
+                            .first
+                        )
+                        if submit.count() > 0:
+                            submit.click(timeout=5000)
+                        else:
+                            pwd_inp.press("Enter")
                         time.sleep(4)
 
                     # Check MFA binding guide first (NOT a real verification wall!)
