@@ -550,7 +550,10 @@ def _discover_gitcode_links(page) -> list[str]:
         )
         seen: list[str] = []
         for h in hrefs:
-            clean = re.sub(r"\.git$", "", h.split("#")[0].split("?")[0].rstrip("/"))
+            m = re.match(r"^(https?://gitcode\.(?:com|net)/[^/]+/[^/#?]+)", h, re.I)
+            if not m:
+                continue
+            clean = re.sub(r"\.git$", "", m.group(1).rstrip("/"))
             if clean not in seen:
                 seen.append(clean)
         return seen
