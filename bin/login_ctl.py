@@ -407,8 +407,12 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                             except Exception:
                                 continue
                         if not clicked_login or "grow.developer.huaweicloud.com" in (page.url or ""):
-                            page.goto("https://auth.huaweicloud.com/authui/login.html", wait_until="domcontentloaded", timeout=30000)
-                            time.sleep(3.5)
+                            page.goto(
+                                "https://auth.huaweicloud.com/authui/login.html?service=https%3A%2F%2Fgrow.developer.huaweicloud.com%2F#/login",
+                                wait_until="domcontentloaded",
+                                timeout=30000,
+                            )
+                            time.sleep(4.0)
 
                     pwd_inp = page.locator("input[type='password']:visible").first
                     if login_mode == "email":
@@ -440,7 +444,9 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                         otp_inp = page.locator("input[placeholder*='验证码']:visible, input[name*='code']:visible").first
                         otp_inp.wait_for(state="visible", timeout=8000)
                         otp_inp.fill(code)
-                        submit = page.locator("#btn_submit, button:has-text('登录'):visible, div.btnDiv:has-text('登录'):visible").first
+                        submit = page.locator(
+                            "span.hwid-text-container:text-is('登录'):visible, #btn_submit:visible, button:text-is('登录'):visible, div.btnDiv:text-is('登录'):visible"
+                        ).first
                         submit.click(timeout=5000)
                         time.sleep(4)
                     else:
@@ -457,14 +463,19 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
 
                         # Fill username & password (in-memory only)
                         user_inp = page.locator(
-                            "input[type='text']:visible, input[name*='user']:visible, input[placeholder*='账号']:visible, input[placeholder*='手机']:visible, input[placeholder*='邮箱']:visible"
+                            "input[name='userAccount']:visible, input.userAccount:visible, input[placeholder*='手机号']:visible, input[placeholder*='账号']:visible, input[type='text']:visible"
                         ).first
-                        pwd_inp = page.locator("input[type='password']:visible").first
+                        pwd_inp = page.locator("input.hwid-input-pwd:visible, input[type='password']:visible").first
                         user_inp.wait_for(state="visible", timeout=12000)
+                        user_inp.click(timeout=3000)
                         user_inp.fill(username)
+                        pwd_inp.click(timeout=3000)
                         pwd_inp.fill(password)
+                        time.sleep(0.8)
 
-                        submit = page.locator("#btn_submit, button:has-text('登录'):visible, div.btnDiv:has-text('登录'):visible").first
+                        submit = page.locator(
+                            "span.hwid-text-container:text-is('登录'):visible, #btn_submit:visible, button:text-is('登录'):visible, div.btnDiv:text-is('登录'):visible"
+                        ).first
                         submit.click(timeout=5000)
                         time.sleep(4)
 
