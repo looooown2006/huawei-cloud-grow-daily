@@ -693,7 +693,25 @@ def _dismiss_atomgit_guide(gc) -> None:
             break
 
 
-def _step_agent_issue(ctx: AccountContext, context, page, grow_url: str, agent_url: str) -> str:
+def _save_failure_shot(ctx: AccountContext, page, step_tag: str) -> str:
+    """Save diagnostic screenshot on step failure (no credentials on task pages)."""
+    try:
+        ts = now_bj().strftime("%Y%m%d-%H%M%S")
+        shot = ctx.logs_dir / f"fail-{step_tag}-{ts}.png"
+        page.screenshot(path=str(shot), full_page=False, timeout=5000)
+        return shot.name
+    except Exception:
+        return ""
+
+
+def _step_agent_issue(
+    ctx: AccountContext,
+    context,
+    page,
+    grow_url: str,
+    agent_url: str,
+    diag: dict[str, str] | None = None,
+) -> str:
     if not _goto_grow(page, grow_url):
         return "needs_login"
     state, _ = _find_task_card_state(page, ["每周给Agent开发实践中心代码仓提 Issue", "提 Issue", "提交 Issue", "代码仓提 Issue"])
@@ -709,88 +727,159 @@ def _step_agent_issue(ctx: AccountContext, context, page, grow_url: str, agent_u
         template = (f"{base_t}（{today_bj()}）", base_b)
 
     work_page = context.new_page()
+    errors: list[str] = []
     try:
         work_page.goto(agent_url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(4.0)
+        try:
+            work_page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
+        time.sleep(3.5)
         candidates = _discover_gitcode_links(work_page)
         if not candidates:
+            shot = _save_failure_shot(ctx, work_page, "agent_issue")
+            if diag is not None:
+                diag["Agent代码仓提Issue"] = f"no_gitcode_candidates url={work_page.url} shot={shot}"
             return "failed"
 
-        for repo in candidates[:4]:
+        for repo in candidates[:6]:
+            repo_short = repo.rstrip("/").split("/")[-1]
             try:
                 new_issue_url = f"{repo}/issues/new"
-                work_page.goto(new_issue_url, wait_until="domcontentloaded", timeout=30000)
-                time.sleep(5.0)
+                work_page.goto(new_issue_url, wait_until="domcontentloaded", timeout=25000)
+                try:
+                    work_page.wait_for_load_state("networkidle", timeout=12000)
+                except Exception:
+                    pass
+                time.sleep(3.5)
                 _dismiss_atomgit_guide(work_page)
+                cur_url = work_page.url or ""
                 text = _visible_body_text(work_page)
                 if "登录" in text and "注册" in text and "Issue" not in text:
                     return "needs_login"
+                if any(k in text for k in ("404", "页面不存在", "已关闭 Issue", "Issue 功能已关闭")):
+                    errors.append(f"{repo_short}:closed_or_404")
+                    continue
 
-                # Handle repos that disable blank issues and show a template chooser
-                if "Issue 模板" in text or "空白issue模板" in text or "模板" in text:
+                # Handle GitCode / AtomGit template chooser (/issues/create/choose or '使用该模板')
+                is_chooser = "/choose" in cur_url or any(
+                    k in text for k in ("使用该模板", "使用模板", "空白issue模板", "请使用以下 Issue 模板")
+                )
+                if is_chooser:
+                    picked = False
                     for tsel in [
-                        "a:has-text('使用模板')",
+                        "button:has-text('使用该模板')",
+                        "a:has-text('使用该模板')",
                         "button:has-text('使用模板')",
+                        "a:has-text('使用模板')",
+                        "button:has-text('创建空白')",
+                        "a:has-text('空白')",
                         "a[href*='template=']",
                         "button:has-text('开始')",
-                        "a:has-text('新建')",
                     ]:
                         try:
-                            tbtn = work_page.locator(tsel).first
-                            if tbtn.count() > 0 and tbtn.is_visible():
-                                tbtn.click(timeout=5000)
-                                time.sleep(4.0)
-                                break
+                            # Prefer feature-suggestion / second template when multiple exist, else first visible
+                            locs = work_page.locator(tsel)
+                            cnt = locs.count()
+                            if cnt > 0:
+                                target_btn = locs.nth(1) if cnt > 1 else locs.first
+                                if not target_btn.is_visible():
+                                    target_btn = locs.first
+                                if target_btn.is_visible():
+                                    target_btn.click(timeout=5000)
+                                    try:
+                                        work_page.wait_for_load_state("networkidle", timeout=12000)
+                                    except Exception:
+                                        pass
+                                    time.sleep(3.5)
+                                    picked = True
+                                    break
                         except Exception:
                             continue
+                    if not picked:
+                        errors.append(f"{repo_short}:template_btn_not_found")
+                        continue
+                    _dismiss_atomgit_guide(work_page)
 
-                title_inp = work_page.locator("input[placeholder*='Issue 标题'], input[placeholder*='标题'], input[name='title']").first
-                title_inp.wait_for(state="visible", timeout=15000)
+                title_inp = work_page.locator(
+                    "input[placeholder*='Issue 标题'], input[placeholder*='标题'], input[name='title'], input[placeholder*='Title']"
+                ).first
+                title_inp.wait_for(state="visible", timeout=12000)
                 # Wait for AtomGit SSR hydration & lazy Markdown editor to replace skeleton fallback
                 try:
-                    work_page.locator(".markdown-editor-fallback").wait_for(state="hidden", timeout=20000)
+                    work_page.locator(".markdown-editor-fallback").wait_for(state="hidden", timeout=12000)
                 except Exception:
-                    time.sleep(5.0)
-                time.sleep(1.5)
+                    time.sleep(3.0)
+                time.sleep(1.0)
                 title_inp.click(timeout=5000)
                 title_inp.fill(template[0])
 
-                # Fill hydrated Markdown editor
-                ed = work_page.locator("textarea:visible, [contenteditable='true']:visible, .cm-content:visible, .ProseMirror:visible").first
+                # Fill all visible empty Markdown editors (supports YAML issue templates with multiple required fields)
+                eds = work_page.locator(".cm-content:visible, textarea:visible, [contenteditable='true']:visible, .ProseMirror:visible")
                 try:
-                    ed.wait_for(state="visible", timeout=10000)
-                    ed.click(timeout=3000)
-                    tag = ed.evaluate("e => e.tagName")
-                    if tag == "TEXTAREA":
-                        ed.fill(template[1])
-                    else:
-                        work_page.keyboard.insert_text(template[1])
+                    eds.first.wait_for(state="visible", timeout=10000)
+                    ed_count = min(eds.count(), 6)
+                    for idx_ed in range(ed_count):
+                        ed = eds.nth(idx_ed)
+                        try:
+                            if not ed.is_visible():
+                                continue
+                            cur_txt = (ed.inner_text(timeout=2000) or "").strip()
+                            if len(cur_txt) >= 3:
+                                continue
+                            ed.click(timeout=3000)
+                            tag = ed.evaluate("e => e.tagName")
+                            fill_text = template[1] if idx_ed == 0 else "按上述建议补充完善即可，暂无额外补充。"
+                            if tag == "TEXTAREA":
+                                ed.fill(fill_text)
+                            else:
+                                work_page.keyboard.insert_text(fill_text)
+                            time.sleep(0.3)
+                        except Exception:
+                            continue
                 except Exception:
                     pass
 
                 submit = work_page.locator(
-                    "button:has-text('新建 Issue'):not([disabled]), button:has-text('创建 Issue'):not([disabled]), button:has-text('提交'):not([disabled])"
+                    "button:has-text('新建 Issue'):not([disabled]), "
+                    "button:has-text('创建 Issue'):not([disabled]), "
+                    "button:has-text('提交 Issue'):not([disabled]), "
+                    "button:has-text('新建'):not([disabled]), "
+                    "button:has-text('提交'):not([disabled]), "
+                    "button:has-text('创建'):not([disabled])"
                 ).first
                 submit.wait_for(state="visible", timeout=10000)
                 submit.click(timeout=5000)
                 time.sleep(5.0)
 
-                # Verify navigation away from /issues/new
-                if "/issues/new" in (work_page.url or ""):
+                after_url = work_page.url or ""
+                # Verify navigation away from /issues/new or /issues/create (or landed on /issues/<id>)
+                if re.search(r"/issues/(new|create)\b", after_url) and not re.search(r"/issues/\d+", after_url):
+                    errors.append(f"{repo_short}:stayed_on_form({after_url})")
                     continue
 
                 issue_ledger.setdefault("submitted", []).append({
                     "date": today_bj(),
                     "repo": repo,
                     "title": template[0],
-                    "url": work_page.url,
+                    "url": after_url,
                 })
                 write_json(ctx.issue_ledger_path, issue_ledger)
+                if diag is not None:
+                    diag["Agent代码仓提Issue"] = f"ok repo={repo_short} url={after_url}"
                 return "ok"
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{repo_short}:{type(exc).__name__}:{str(exc).splitlines()[0][:60]}")
                 continue
+
+        shot = _save_failure_shot(ctx, work_page, "agent_issue")
+        if diag is not None:
+            diag["Agent代码仓提Issue"] = f"tried={len(errors)} [{'; '.join(errors[:3])}] shot={shot}"
         return "failed"
-    except Exception:
+    except Exception as exc:
+        shot = _save_failure_shot(ctx, work_page, "agent_issue")
+        if diag is not None:
+            diag["Agent代码仓提Issue"] = f"exc={type(exc).__name__}:{str(exc)[:80]} shot={shot}"
         return "failed"
     finally:
         try:
@@ -917,12 +1006,30 @@ def run_all_tasks(ctx: AccountContext) -> dict:
     from playwright.sync_api import sync_playwright
 
     steps: dict[str, str] = {}
+    step_details: dict[str, str] = {}
     points_before = 0
     points_after = 0
     today_delta = 0
     starred_recent: list[str] = []
     abort_reason: str | None = None
     needs_human = False
+
+    def _checkpoint() -> dict:
+        snap = {
+            "account": ctx.account_id,
+            "date": today_bj(),
+            "at": now_bj().isoformat(),
+            "points_before": points_before,
+            "points_after": points_after,
+            "delta": today_delta,
+            "steps": dict(steps),
+            "step_details": dict(step_details),
+            "starred_harmony_recent": list(starred_recent),
+            "abort": abort_reason,
+            "needs_human": needs_human,
+        }
+        write_json(ctx.state_dir / "last-run.json", snap)
+        return snap
 
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(ctx.cdp_url)
@@ -934,25 +1041,35 @@ def run_all_tasks(ctx: AccountContext) -> dict:
             needs_human = True
         else:
             points_before, _ = _read_points_detail(page, grow_url)
+            _checkpoint()
 
             steps["每日签到"] = _with_retry(lambda: _step_checkin(page, grow_url))
+            _checkpoint()
             if steps["每日签到"] == "needs_login":
                 abort_reason = "login_expired_at_checkin"
                 needs_human = True
             else:
                 steps["体验AI_DevSpace"] = _with_retry(lambda: _step_devspace(context, page, grow_url))
+                _checkpoint()
                 steps["每日浏览鸿蒙案例"] = _with_retry(lambda: _step_harmony_browse(context, page, grow_url))
+                _checkpoint()
 
                 st, starred_recent = _step_harmony_star(ctx, context, page, grow_url)
                 if st == "failed":
                     st, starred_recent = _step_harmony_star(ctx, context, page, grow_url)
                 steps["鸿蒙案例Star"] = st
+                _checkpoint()
 
                 steps["Agent代码仓Star"] = _with_retry(lambda: _step_agent_star(ctx, context, page, grow_url, agent_url))
+                _checkpoint()
                 if enable_issue:
-                    steps["Agent代码仓提Issue"] = _with_retry(lambda: _step_agent_issue(ctx, context, page, grow_url, agent_url))
+                    steps["Agent代码仓提Issue"] = _with_retry(
+                        lambda: _step_agent_issue(ctx, context, page, grow_url, agent_url, step_details)
+                    )
+                    _checkpoint()
                 if enable_practice:
                     steps["每周鸿蒙云端实践"] = _with_retry(lambda: _step_weekly_cloud_practice(ctx, context, page, grow_url))
+                    _checkpoint()
 
                 # Allow points ledger to settle before final read
                 time.sleep(10.0)
@@ -964,20 +1081,7 @@ def run_all_tasks(ctx: AccountContext) -> dict:
         needs_human = True
         abort_reason = abort_reason or "gitcode_or_grow_needs_login"
 
-    result = {
-        "account": ctx.account_id,
-        "date": today_bj(),
-        "at": now_bj().isoformat(),
-        "points_before": points_before,
-        "points_after": points_after,
-        "delta": today_delta,
-        "steps": steps,
-        "starred_harmony_recent": starred_recent,
-        "abort": abort_reason,
-        "needs_human": needs_human,
-    }
-    write_json(ctx.state_dir / "last-run.json", result)
-    return result
+    return _checkpoint()
 
 
 def _log_step(ctx: AccountContext, step: str, status: str, detail: str = "") -> None:
@@ -1005,6 +1109,7 @@ def run_single_step(ctx: AccountContext, step_key: str) -> dict:
             _log_step(ctx, step_key, "needs_login", "not_logged_in")
             return {"step": step_key, "status": "needs_login"}
 
+        diag: dict[str, str] = {}
         if step_key == "checkin":
             st = _with_retry(lambda: _step_checkin(page, grow_url))
         elif step_key == "devspace":
@@ -1016,15 +1121,16 @@ def run_single_step(ctx: AccountContext, step_key: str) -> dict:
         elif step_key == "agent_star":
             st = _with_retry(lambda: _step_agent_star(ctx, context, page, grow_url, agent_url))
         elif step_key == "agent_issue":
-            st = _with_retry(lambda: _step_agent_issue(ctx, context, page, grow_url, agent_url))
+            st = _with_retry(lambda: _step_agent_issue(ctx, context, page, grow_url, agent_url, diag))
         elif step_key == "cloud_practice":
             st = _with_retry(lambda: _step_weekly_cloud_practice(ctx, context, page, grow_url))
         else:
             return {"step": step_key, "status": "invalid_step"}
 
-        _log_step(ctx, step_key, st)
+        detail_txt = next(iter(diag.values()), "")
+        _log_step(ctx, step_key, st, detail_txt)
         pts, delta = _read_points_detail(page, grow_url)
-        return {"step": step_key, "status": st, "points_after": pts, "today_delta": delta}
+        return {"step": step_key, "status": st, "detail": detail_txt, "points_after": pts, "today_delta": delta}
 
 
 def main() -> int:
@@ -1046,8 +1152,9 @@ def main() -> int:
         return 0 if res.get("status") in ("ok", "skipped_already_finished") else 3
 
     res = run_all_tasks(ctx)
+    details = res.get("step_details", {}) or {}
     for k, v in res.get("steps", {}).items():
-        _log_step(ctx, k, v)
+        _log_step(ctx, k, v, str(details.get(k, "")))
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
     if res.get("needs_human"):

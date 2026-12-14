@@ -172,16 +172,23 @@ def get_account_ctx(account_id: str) -> AccountContext:
 
 
 def run_utf8(cmd: list[str], timeout: int = 60, cwd: Path | None = None) -> tuple[int, str, str]:
-    """Windows-safe subprocess wrapper: never uses text=True (avoids GBK decode crash)."""
-    p = subprocess.run(
-        cmd,
-        cwd=str(cwd or ROOT_DIR),
-        capture_output=True,
-        timeout=timeout,
-    )
-    stdout = (p.stdout or b"").decode("utf-8", "replace")
-    stderr = (p.stderr or b"").decode("utf-8", "replace")
-    return p.returncode, stdout, stderr
+    """Windows-safe subprocess wrapper: never uses text=True (avoids GBK decode crash) and never raises on timeout."""
+    try:
+        p = subprocess.run(
+            cmd,
+            cwd=str(cwd or ROOT_DIR),
+            capture_output=True,
+            timeout=timeout,
+        )
+        stdout = (p.stdout or b"").decode("utf-8", "replace")
+        stderr = (p.stderr or b"").decode("utf-8", "replace")
+        return p.returncode, stdout, stderr
+    except subprocess.TimeoutExpired as exc:
+        out_b = exc.stdout if isinstance(exc.stdout, (bytes, bytearray)) else (exc.stdout or "").encode("utf-8", "replace")
+        err_b = exc.stderr if isinstance(exc.stderr, (bytes, bytearray)) else (exc.stderr or "").encode("utf-8", "replace")
+        stdout = out_b.decode("utf-8", "replace")
+        stderr = f"TIMEOUT after {timeout}s\n" + err_b.decode("utf-8", "replace")
+        return -124, stdout, stderr
 
 
 def read_json(path: Path, default: Any) -> Any:

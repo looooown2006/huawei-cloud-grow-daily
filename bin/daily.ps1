@@ -170,10 +170,14 @@ try {
 
         $suffix = if ($acct -eq "1") { "" } else { "$acct" }
         $lastRunPath = Join-Path (Join-Path $Root "state$suffix") "last-run.json"
+        $lrObj = $null
         if (Test-Path $lastRunPath) {
-            $acctSummary[$acct] = (Get-Content $lastRunPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+            try { $lrObj = (Get-Content $lastRunPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {}
+        }
+        if ($lrObj -and $lrObj.date -eq $today) {
+            $acctSummary[$acct] = $lrObj
         } else {
-            $acctSummary[$acct] = @{ points_before = 0; points_after = 0; delta = 0; steps = @{}; abort = "no_last_run"; needs_human = ($rc -eq 2) }
+            $acctSummary[$acct] = @{ account = $acct; date = $today; points_before = 0; points_after = 0; delta = 0; steps = @{}; step_details = @{}; abort = "stale_or_missing_last_run"; needs_human = ($rc -eq 2) }
         }
 
         if ($rc -eq 2) {

@@ -208,24 +208,43 @@ def _run_native_linux(args) -> int:
             if idx > 0:
                 time.sleep(random.randint(60, 180))
 
-            def _exec_one() -> int:
+            def _exec_one() -> tuple[int, str | None]:
                 rc_s, _, _ = run_utf8([sys.executable, str(BIN_DIR / "browserctl.py"), "start", "--account", acct], timeout=35)
                 if rc_s != 0:
-                    return 3
+                    return 3, "browser_start_failed"
                 try:
-                    rc_t, _, _ = run_utf8([sys.executable, str(BIN_DIR / "tasks.py"), "--account", acct], timeout=600)
+                    rc_t, _, _ = run_utf8([sys.executable, str(BIN_DIR / "tasks.py"), "--account", acct], timeout=900)
                 finally:
                     run_utf8([sys.executable, str(BIN_DIR / "browserctl.py"), "finalize", "--account", acct], timeout=45)
-                return 2 if rc_t == 2 else (0 if rc_t == 0 else 3)
+                if rc_t == -124:
+                    return 3, "tasks_timeout_900s"
+                return (2 if rc_t == 2 else (0 if rc_t == 0 else 3)), None
 
-            rc = _exec_one()
+            rc, exec_abort = _exec_one()
             if rc == 2:
                 rc_h, _, _ = run_utf8([sys.executable, str(BIN_DIR / "login_ctl.py"), "--account", acct, "--auto-heal"], timeout=180)
                 if rc_h == 0:
-                    rc = _exec_one()
+                    rc, exec_abort = _exec_one()
 
             ctx = get_account_ctx(acct)
-            acct_summary[acct] = read_json(ctx.state_dir / "last-run.json", {"abort": "no_last_run", "needs_human": rc == 2})
+            lr = read_json(ctx.state_dir / "last-run.json", None)
+            if isinstance(lr, dict) and lr.get("date") == today:
+                if exec_abort and not lr.get("abort"):
+                    lr["abort"] = exec_abort
+                acct_summary[acct] = lr
+            else:
+                acct_summary[acct] = {
+                    "account": acct,
+                    "date": today,
+                    "at": now_bj().isoformat(),
+                    "points_before": 0,
+                    "points_after": 0,
+                    "delta": 0,
+                    "steps": {},
+                    "step_details": {},
+                    "abort": exec_abort or "stale_or_missing_last_run",
+                    "needs_human": rc == 2,
+                }
             if rc == 2:
                 overall_result, overall_exit = "NEEDS_LOGIN", 10
                 needs_human = f"账号 {acct} 需要人工登录（运行 python3 bin/login_ctl.py --account {acct} --interactive）"
@@ -270,7 +289,7 @@ def cmd_run(args) -> int:
     ]
     if args.force:
         cmd.append("-Force")
-    rc, out, err = run_utf8(cmd, timeout=900)
+    rc, out, err = run_utf8(cmd, timeout=1080)
     summary = read_json(ROOT_DIR / "reports" / "daily-summary.json", None)
     print(json.dumps({
         "exit": rc,

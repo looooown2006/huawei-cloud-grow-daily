@@ -89,7 +89,15 @@ def format_daily_report(summary: dict) -> tuple[str, str]:
         lines.append(f"今日获得：+{delta} 分{detail}")
         lines.append(f"总积分：{pts_after} 分")
 
-        failed = [f"{k}({v})" for k, v in steps.items() if v not in ("ok", "skipped_already_finished", "skipped_weekly_done")]
+        details: dict = info.get("step_details", {}) or {}
+        failed = []
+        for k, v in steps.items():
+            if v not in ("ok", "skipped_already_finished", "skipped_weekly_done"):
+                d_txt = str(details.get(k, "")).strip()
+                if d_txt:
+                    failed.append(f"{k}({v}: {d_txt[:80]})")
+                else:
+                    failed.append(f"{k}({v})")
         if info.get("abort"):
             failed.append(f"中止原因: {info['abort']}")
         if failed:
