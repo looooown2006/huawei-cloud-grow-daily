@@ -879,21 +879,33 @@ def _step_agent_issue(
                 except Exception:
                     pass
 
-                submit = work_page.locator(
-                    "button:has-text('新建 Issue'):not([disabled]), "
-                    "button:has-text('创建 Issue'):not([disabled]), "
-                    "button:has-text('提交 Issue'):not([disabled]), "
-                    "button:has-text('新建'):not([disabled]), "
-                    "button:has-text('提交'):not([disabled]), "
-                    "button:has-text('创建'):not([disabled])"
-                ).first
-                submit.wait_for(state="visible", timeout=10000)
-                submit.click(timeout=5000)
-                time.sleep(5.0)
+                # Click the form submit button by strict priority (never match top-nav '+' menu)
+                submit_btn = None
+                for btn_pat in [
+                    re.compile(r"^\s*(新建|提交|创建)\s*Issue\s*$", re.I),
+                    re.compile(r"^\s*提交\s*$"),
+                    re.compile(r"^\s*创建\s*$"),
+                ]:
+                    cand = work_page.locator("button:not([disabled])").filter(has_text=btn_pat).locator("visible=true")
+                    if cand.count() > 0:
+                        submit_btn = cand.last
+                        break
+                if submit_btn is None:
+                    errors.append(f"{repo_short}:submit_btn_not_found")
+                    continue
+                submit_btn.scroll_into_view_if_needed(timeout=4000)
+                submit_btn.click(timeout=5000)
 
+                # Wait up to 15s for async submit + navigation to /issues/<id>
                 after_url = work_page.url or ""
-                # Verify navigation away from /issues/new or /issues/create (or landed on /issues/<id>)
-                if re.search(r"/issues/(new|create)\b", after_url) and not re.search(r"/issues/\d+", after_url):
+                submitted_ok = False
+                for _ in range(15):
+                    time.sleep(1.0)
+                    after_url = work_page.url or ""
+                    if re.search(r"/issues/\d+", after_url) or not re.search(r"/issues/(new|create)\b", after_url):
+                        submitted_ok = True
+                        break
+                if not submitted_ok:
                     errors.append(f"{repo_short}:stayed_on_form({after_url})")
                     continue
 
