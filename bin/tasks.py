@@ -433,6 +433,38 @@ def _step_harmony_browse(context, page, grow_url: str) -> str:
             pass
 
 
+def _is_gitcode_login_wall(page) -> bool:
+    """Detect AtomGit / GitCode login redirect or QR/modal login overlay (zh-CN & en-US)."""
+    cur_url = (page.url or "").lower()
+    if any(k in cur_url for k in ("/login", "/sign_in", "passport.", "oauth", "auth.atomgit", "auth.gitcode")):
+        return True
+    try:
+        hit = page.evaluate(
+            """() => {
+                const re = /(扫码登录|微信扫码|华为账号登录|登录\\s*AtomGit|登录\\s*GitCode|密码登录|验证码登录|Sign\\s*in|Log\\s*in|Scan\\s*(QR|to\\s*log\\s*in|with)|AtomGit\\s*Account|Welcome\\s*back)/i;
+                const dialogs = Array.from(document.querySelectorAll(
+                    "[role='dialog'], .el-dialog, .devui-modal, .ant-modal, [class*='login-modal'], [class*='auth-modal'], [class*='login-dialog'], [class*='LoginModal'], [class*='qrcode']"
+                ));
+                for (const d of dialogs) {
+                    const style = window.getComputedStyle(d);
+                    if (style.display === 'none' || style.visibility === 'hidden' || d.offsetParent === null) continue;
+                    const txt = (d.innerText || '').trim();
+                    if (txt && re.test(txt)) return true;
+                }
+                const bodyTxt = (document.body && document.body.innerText) ? document.body.innerText : '';
+                if (/(扫码登录|微信扫码登录|Scan\\s*QR\\s*code|Scan\\s*to\\s*sign\\s*in)/i.test(bodyTxt)) return true;
+                if ((bodyTxt.includes('登录') && bodyTxt.includes('注册') && !bodyTxt.includes('Star') && !bodyTxt.includes('Issue'))
+                    || (/Sign\\s*in/i.test(bodyTxt) && /Sign\\s*up/i.test(bodyTxt) && !bodyTxt.includes('Star') && !bodyTxt.includes('Issue'))) {
+                    return true;
+                }
+                return false;
+            }"""
+        )
+        return bool(hit)
+    except Exception:
+        return False
+
+
 def _gitcode_star_repo(context, repo_url: str) -> str:
     """Open a GitCode repo and click Star ONLY if not already starred (never unstar!)."""
     gc = context.new_page()
@@ -443,8 +475,7 @@ def _gitcode_star_repo(context, repo_url: str) -> str:
         except Exception:
             pass
         time.sleep(2.5)
-        text = _visible_body_text(gc)
-        if "登录" in text and "注册" in text and "Star" not in text:
+        if _is_gitcode_login_wall(gc):
             return "needs_login"
 
         # Dismiss AtomGit onboarding spotlight guide (.spotlight-guide) if present
@@ -755,7 +786,10 @@ def _step_agent_issue(
                 _dismiss_atomgit_guide(work_page)
                 cur_url = work_page.url or ""
                 text = _visible_body_text(work_page)
-                if "登录" in text and "注册" in text and "Issue" not in text:
+                if _is_gitcode_login_wall(work_page):
+                    shot = _save_failure_shot(ctx, work_page, "agent_issue_login_wall")
+                    if diag is not None:
+                        diag["Agent代码仓提Issue"] = f"gitcode_login_wall repo={repo_short} url={cur_url} shot={shot}"
                     return "needs_login"
                 if any(k in text for k in ("404", "页面不存在", "已关闭 Issue", "Issue 功能已关闭")):
                     errors.append(f"{repo_short}:closed_or_404")
@@ -800,6 +834,11 @@ def _step_agent_issue(
                         errors.append(f"{repo_short}:template_btn_not_found")
                         continue
                     _dismiss_atomgit_guide(work_page)
+                    if _is_gitcode_login_wall(work_page):
+                        shot = _save_failure_shot(ctx, work_page, "agent_issue_login_wall")
+                        if diag is not None:
+                            diag["Agent代码仓提Issue"] = f"gitcode_login_wall_after_template repo={repo_short} url={work_page.url} shot={shot}"
+                        return "needs_login"
 
                 title_inp = work_page.locator(
                     "input[placeholder*='Issue 标题'], input[placeholder*='标题'], input[name='title'], input[placeholder*='Title']"

@@ -48,6 +48,7 @@ def start_browser(ctx: AccountContext, headless: bool = False, url: str = "about
         f"--remote-debugging-port={ctx.cdp_port}",
         "--remote-debugging-address=127.0.0.1",
         "--window-size=1440,900",
+        "--lang=zh-CN",
         f"--user-data-dir={ctx.profile_dir}",
         "--no-first-run",
         "--no-default-browser-check",

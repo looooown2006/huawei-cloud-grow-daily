@@ -150,14 +150,22 @@ def check_login(ctx: AccountContext, headless: bool = False) -> dict:
                     logged_in = True
                     reason = "ok_inferred"
 
-            # Check GitCode session
+            # Check GitCode / AtomGit session (supports both zh-CN and en-US locales)
             try:
                 gc_page = context.new_page()
                 gc_page.goto(gitcode_url, wait_until="domcontentloaded", timeout=25000)
                 time.sleep(2.5)
+                gc_url = (gc_page.url or "").lower()
                 gc_text = _visible_body_text(gc_page)
-                gc_login = gc_page.locator("a:has-text('登录'), button:has-text('登录')")
-                gitcode_logged_in = not (gc_login.count() > 0 and gc_login.first.is_visible() and "注册" in gc_text)
+                gc_login = gc_page.locator(
+                    "a:has-text('登录'), button:has-text('登录'), "
+                    "a:has-text('Sign in'), button:has-text('Sign in'), "
+                    "a:has-text('Log in'), button:has-text('Log in')"
+                )
+                has_login_btn = gc_login.count() > 0 and gc_login.first.is_visible()
+                has_signup = any(k in gc_text for k in ("注册", "Sign up", "Register", "扫码登录", "Scan QR"))
+                on_login_url = any(k in gc_url for k in ("/login", "/sign_in", "passport.", "oauth", "auth.atomgit", "auth.gitcode"))
+                gitcode_logged_in = not (on_login_url or (has_login_btn and has_signup))
                 gc_page.close()
             except Exception:
                 gitcode_logged_in = False
