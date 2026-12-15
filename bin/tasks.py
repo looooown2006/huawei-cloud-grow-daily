@@ -386,7 +386,7 @@ def _step_devspace(context, page, grow_url: str) -> str:
             pass
 
 
-def _discover_harmony_cases(page) -> list[str]:
+def _discover_harmony_cases(page, max_pages: int = 4) -> list[str]:
     cfg = load_config()
     cases_url = cfg.get("harmony_cases_url", "https://harmonybp.developer.huaweicloud.com/cases")
     page.goto(cases_url, wait_until="domcontentloaded", timeout=35000)
@@ -395,15 +395,67 @@ def _discover_harmony_cases(page) -> list[str]:
     except Exception:
         pass
     time.sleep(3.0)
-    try:
-        urls = page.evaluate(
-            r"""() => Array.from(document.querySelectorAll('a[href]'))
-                .map(a => a.href)
-                .filter(h => /harmonybp\.developer\.huaweicloud\.com\/cases\/[^#?]+/.test(h))"""
-        )
-        return list(dict.fromkeys(urls))
-    except Exception:
-        return []
+
+    collected: list[str] = []
+
+    def _harvest() -> int:
+        added = 0
+        try:
+            urls = page.evaluate(
+                r"""() => Array.from(document.querySelectorAll('a[href]'))
+                    .map(a => a.href)
+                    .filter(h => /harmonybp\.developer\.huaweicloud\.com\/cases\/[^#?]+/.test(h))"""
+            )
+            for u in urls:
+                if u not in collected:
+                    collected.append(u)
+                    added += 1
+        except Exception:
+            pass
+        return added
+
+    _harvest()
+    for _ in range(max_pages - 1):
+        # Scroll to bottom first to trigger lazy-load / reveal pagination controls
+        try:
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            time.sleep(1.5)
+        except Exception:
+            pass
+        if _harvest() > 0:
+            continue
+
+        clicked_next = False
+        for nxt_sel in [
+            "button:has-text('加载更多'):not([disabled])",
+            "a:has-text('加载更多')",
+            "button:has-text('下一页'):not([disabled])",
+            "a:has-text('下一页')",
+            ".btn-next:not([disabled]):not(.is-disabled)",
+            ".ti-pagination-next:not(.disabled)",
+            "[aria-label='Next']:not([disabled])",
+            "li.ant-pagination-next:not(.ant-pagination-disabled) button",
+        ]:
+            try:
+                loc = page.locator(nxt_sel).locator("visible=true").first
+                if loc.count() > 0:
+                    loc.scroll_into_view_if_needed(timeout=3000)
+                    loc.click(timeout=4000)
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=10000)
+                    except Exception:
+                        pass
+                    time.sleep(2.5)
+                    clicked_next = True
+                    break
+            except Exception:
+                continue
+        if not clicked_next:
+            break
+        if _harvest() == 0:
+            break
+
+    return collected
 
 
 def _step_harmony_browse(context, page, grow_url: str) -> str:
@@ -606,7 +658,7 @@ def _step_harmony_star(ctx: AccountContext, context, page, grow_url: str) -> tup
     candidates: list[str] = []
     try:
         cases = _discover_harmony_cases(work_page)
-        for case_url in cases[:30]:
+        for case_url in cases[:48]:
             try:
                 work_page.goto(case_url, wait_until="domcontentloaded", timeout=25000)
                 time.sleep(2.5)
@@ -978,7 +1030,7 @@ def _step_weekly_cloud_practice(
             "button:has-text('在线实践'), "
             "button:has-text('立即实践')"
         )
-        for case_url in cases[:30]:
+        for case_url in cases[:48]:
             if case_url in recent_urls:
                 skipped_recent += 1
                 continue
