@@ -1199,32 +1199,108 @@ def _step_weekly_cloud_practice(
             or any(k in active_text for k in ("作业中心", "创建项目", "开始实践", "开发环境", "编译", "构建", "工作台"))
         )
         if in_workspace:
-            for action_sel in [
-                "button:has-text('立即创建')",
-                "button:has-text('创建项目')",
-                "button:has-text('开始实践')",
-                "button:has-text('拉取代码')",
-                "button:has-text('编译')",
-                "button:has-text('构建')",
-            ]:
-                try:
-                    loc = active.locator(action_sel).first
-                    if loc.count() > 0 and loc.is_visible():
-                        loc.click(timeout=5000)
-                        time.sleep(5.0)
-                except Exception:
-                    continue
-            time.sleep(10.0)
-            ledger.setdefault("records", []).append({"date": today_bj(), "url": chosen_url})
-            write_json(ctx.practice_ledger_path, ledger)
+            case_id = chosen_url.rsplit("/", 1)[-1]
+            # Wait up to 45s for workspace.developer.huaweicloud.com iframe to mount
+            wf = None
+            wf_deadline = time.time() + 45.0
+            while time.time() < wf_deadline:
+                wf = next(
+                    (f for f in active.frames if "workspace.developer.huaweicloud.com" in (f.url or "").lower()),
+                    None,
+                )
+                if wf is not None:
+                    break
+                cur_txt = _visible_body_text(active)
+                if "执行初始化步骤失败" in cur_txt or "环境未创建成功" in cur_txt:
+                    shot = _save_failure_shot(ctx, active, "cloud_practice")
+                    if diag is not None:
+                        diag["每周鸿蒙云端实践"] = f"workspace_init_failed case={case_id} shot={shot}"
+                    return "failed"
+                time.sleep(2.0)
+
+            clicked_create = False
+            project_confirmed = False
+            if wf is not None:
+                # Poll up to 25s for the auto-opened '新建项目' modal's '创建' button
+                create_deadline = time.time() + 25.0
+                nudged_panel = False
+                while time.time() < create_deadline:
+                    try:
+                        cbtn = (
+                            wf.locator("button.btn-primary, button")
+                            .filter(has_text=re.compile(r"^\s*创建\s*$"))
+                            .locator("visible=true")
+                            .last
+                        )
+                        if cbtn.count() > 0:
+                            disabled = cbtn.get_attribute("disabled")
+                            if disabled is None:
+                                cbtn.click(timeout=6000)
+                                clicked_create = True
+                                break
+                    except Exception:
+                        pass
+                    # If modal didn't auto-open after 10s, nudge 鸿蒙开发实践中心 / 新建项目 once
+                    if not nudged_panel and (create_deadline - time.time()) < 15.0:
+                        nudged_panel = True
+                        for nudge_sel in ["text=鸿蒙开发实践中心", "button:has-text('新建项目')"]:
+                            try:
+                                nloc = wf.locator(nudge_sel).locator("visible=true").first
+                                if nloc.count() > 0:
+                                    nloc.click(timeout=4000)
+                                    time.sleep(3.0)
+                                    break
+                            except Exception:
+                                continue
+                    time.sleep(2.0)
+
+                if clicked_create:
+                    # Wait up to 35s for project creation & git clone confirmation (活跃 / CodeArts CLI / 已连接 / 当前项目)
+                    confirm_deadline = time.time() + 35.0
+                    while time.time() < confirm_deadline:
+                        try:
+                            frames_to_check = [
+                                f for f in active.frames
+                                if "workspace.developer.huaweicloud.com" in (f.url or "").lower()
+                            ]
+                            combined = ""
+                            for fr in frames_to_check:
+                                try:
+                                    combined += "\n" + (fr.evaluate("() => (document.body && document.body.innerText) || ''") or "")
+                                except Exception:
+                                    continue
+                            if any(k in combined for k in ("进入开发环境", "CodeArts CLI", "已连接", "当前项目", "活跃")):
+                                project_confirmed = True
+                                break
+                        except Exception:
+                            pass
+                        time.sleep(3.0)
+
+                if clicked_create and project_confirmed:
+                    ledger.setdefault("records", []).append({"date": today_bj(), "url": chosen_url})
+                    write_json(ctx.practice_ledger_path, ledger)
+                    if diag is not None:
+                        diag["每周鸿蒙云端实践"] = f"ok case={case_id} created=true confirmed=true"
+                    if active != work_page:
+                        try:
+                            active.close()
+                        except Exception:
+                            pass
+                    return "ok"
+
+                shot = _save_failure_shot(ctx, active, "cloud_practice")
+                if diag is not None:
+                    diag["每周鸿蒙云端实践"] = (
+                        f"project_create_incomplete case={case_id} clicked_create={clicked_create} "
+                        f"confirmed={project_confirmed} shot={shot}"
+                    )
+                return "failed"
+
+            # Non-DevSpace fallback (legacy CloudIDE / 作业中心 without workspace iframe)
+            shot = _save_failure_shot(ctx, active, "cloud_practice")
             if diag is not None:
-                diag["每周鸿蒙云端实践"] = f"ok case={chosen_url.rsplit('/', 1)[-1]} url={active_url[:100]}"
-            if active != work_page:
-                try:
-                    active.close()
-                except Exception:
-                    pass
-            return "ok"
+                diag["每周鸿蒙云端实践"] = f"workspace_iframe_missing case={case_id} url={active_url[:100]} shot={shot}"
+            return "failed"
 
         shot = _save_failure_shot(ctx, active, "cloud_practice")
         if diag is not None:
