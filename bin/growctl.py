@@ -187,9 +187,18 @@ def _run_native_linux(args) -> int:
     if prev.get("date") == today and prev.get("result") == "OK" and not args.force:
         print(json.dumps({"exit": 0, "skipped": "today_already_ok", "summary": prev}, ensure_ascii=False, indent=2))
         return 0
-    if args.mode == "retry" and prev.get("date") == today and prev_runs >= 2:
-        print(json.dumps({"exit": 0, "skipped": "max_2_runs_per_day", "summary": prev}, ensure_ascii=False, indent=2))
-        return 0
+    if args.mode == "retry" and prev.get("date") == today and not args.force:
+        if prev_runs >= 2:
+            print(json.dumps({"exit": 0, "skipped": "max_2_runs_per_day", "summary": prev}, ensure_ascii=False, indent=2))
+            return 0
+        incomplete = prev.get("result") in ("ENV_ERROR", "SKIP_BUSY", "NEEDS_LOGIN")
+        if not incomplete and isinstance(prev.get("accounts"), dict):
+            for info in prev["accounts"].values():
+                if not isinstance(info, dict) or len(info.get("steps") or {}) < 4:
+                    incomplete = True
+        if not incomplete:
+            print(json.dumps({"exit": 0, "skipped": "real_action_failure_no_blind_retry", "summary": prev}, ensure_ascii=False, indent=2))
+            return 0
 
     if lock_dir.exists():
         age_min = (time.time() - lock_dir.stat().st_mtime) / 60.0

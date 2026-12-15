@@ -939,7 +939,13 @@ def _step_agent_issue(
             pass
 
 
-def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: str) -> str:
+def _step_weekly_cloud_practice(
+    ctx: AccountContext,
+    context,
+    page,
+    grow_url: str,
+    diag: dict[str, str] | None = None,
+) -> str:
     if not _goto_grow(page, grow_url):
         return "needs_login"
     state, _ = _find_task_card_state(page, ["每周实践一次鸿蒙案例", "实践一次鸿蒙案例"])
@@ -951,32 +957,70 @@ def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: st
     recent_urls = {r["url"] for r in ledger.get("records", []) if r.get("date", "") >= cutoff}
 
     work_page = context.new_page()
+    active = work_page
+    chosen_url = ""
+    skipped_recent = 0
+    skipped_paid = 0
+    skipped_nobtn = 0
     try:
         cases = _discover_harmony_cases(work_page)
-        chosen_url = ""
+        if not cases:
+            shot = _save_failure_shot(ctx, work_page, "cloud_practice")
+            if diag is not None:
+                diag["每周鸿蒙云端实践"] = f"no_cases_discovered url={work_page.url} shot={shot}"
+            return "failed"
+
+        cloud_btn = None
+        cloud_btn_sel = (
+            "button.cp-btn--primary:has-text('云端实践'), "
+            "button:has-text('云端实践'), "
+            "a:has-text('云端实践'), "
+            "button:has-text('在线实践'), "
+            "button:has-text('立即实践')"
+        )
         for case_url in cases[:30]:
             if case_url in recent_urls:
+                skipped_recent += 1
                 continue
             work_page.goto(case_url, wait_until="domcontentloaded", timeout=30000)
-            time.sleep(3.5)
+            try:
+                work_page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                pass
+            time.sleep(2.5)
             if LOGIN_URL_RE.search(work_page.url or ""):
                 return "needs_login"
             body_text = _visible_body_text(work_page)
             # Zero-spend guard: NEVER select a case requiring paid cloud resources
             if any(k in body_text for k in ("需要付费", "付费开通", "费用预估", "按需购买")):
+                skipped_paid += 1
+                continue
+            cand = work_page.locator(cloud_btn_sel).locator("visible=true").first
+            if cand.count() == 0:
+                skipped_nobtn += 1
                 continue
             chosen_url = case_url
+            cloud_btn = cand
             break
 
-        if not chosen_url:
+        if not chosen_url or cloud_btn is None:
+            shot = _save_failure_shot(ctx, work_page, "cloud_practice")
+            if diag is not None:
+                diag["每周鸿蒙云端实践"] = (
+                    f"no_eligible_case total={len(cases)} recent={skipped_recent} "
+                    f"paid={skipped_paid} nobtn={skipped_nobtn} shot={shot}"
+                )
             return "failed"
 
-        cloud_btn = work_page.locator("button.cp-btn--primary:has-text('云端实践'), button:has-text('云端实践')").first
-        cloud_btn.wait_for(state="visible", timeout=10000)
         before_pages = len(context.pages)
+        cloud_btn.scroll_into_view_if_needed(timeout=4000)
         cloud_btn.click(timeout=5000)
         time.sleep(5.0)
         active = context.pages[-1] if len(context.pages) > before_pages else work_page
+        try:
+            active.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
 
         if LOGIN_URL_RE.search(active.url or ""):
             return "needs_login"
@@ -986,6 +1030,10 @@ def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: st
         _enter_free_trial_workspace(active)
         if len(context.pages) > before_enter_pages:
             active = context.pages[-1]
+            try:
+                active.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
             time.sleep(4.0)
             _enter_free_trial_workspace(active)
 
@@ -995,6 +1043,9 @@ def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: st
         # Verify zero-spend guard didn't land on a billing/checkout page
         active_text = _visible_body_text(active)
         if any(k in active_text for k in ("立即支付", "确认付款", "待支付订单")):
+            shot = _save_failure_shot(ctx, active, "cloud_practice")
+            if diag is not None:
+                diag["每周鸿蒙云端实践"] = f"billing_guard_triggered url={active.url} shot={shot}"
             return "failed"
 
         # If in 作业中心 / DevSpace / CloudIDE, trigger free creation / git pull / build actions
@@ -1021,16 +1072,33 @@ def _step_weekly_cloud_practice(ctx: AccountContext, context, page, grow_url: st
             time.sleep(10.0)
             ledger.setdefault("records", []).append({"date": today_bj(), "url": chosen_url})
             write_json(ctx.practice_ledger_path, ledger)
+            if diag is not None:
+                diag["每周鸿蒙云端实践"] = f"ok case={chosen_url.rsplit('/', 1)[-1]} url={active_url[:100]}"
             if active != work_page:
                 try:
                     active.close()
                 except Exception:
                     pass
             return "ok"
+
+        shot = _save_failure_shot(ctx, active, "cloud_practice")
+        if diag is not None:
+            diag["每周鸿蒙云端实践"] = f"not_in_workspace case={chosen_url.rsplit('/', 1)[-1]} url={active_url[:100]} shot={shot}"
         return "failed"
-    except Exception:
+    except Exception as exc:
+        shot = _save_failure_shot(ctx, active, "cloud_practice")
+        if diag is not None:
+            diag["每周鸿蒙云端实践"] = (
+                f"exc={type(exc).__name__}:{str(exc).splitlines()[0][:80]} "
+                f"url={(active.url or '')[:80]} shot={shot}"
+            )
         return "failed"
     finally:
+        if active != work_page:
+            try:
+                active.close()
+            except Exception:
+                pass
         try:
             work_page.close()
         except Exception:
@@ -1119,7 +1187,9 @@ def run_all_tasks(ctx: AccountContext) -> dict:
                     )
                     _checkpoint()
                 if enable_practice:
-                    steps["每周鸿蒙云端实践"] = _with_retry(lambda: _step_weekly_cloud_practice(ctx, context, page, grow_url))
+                    steps["每周鸿蒙云端实践"] = _with_retry(
+                        lambda: _step_weekly_cloud_practice(ctx, context, page, grow_url, step_details)
+                    )
                     _checkpoint()
 
                 # Allow points ledger to settle before final read
@@ -1174,7 +1244,7 @@ def run_single_step(ctx: AccountContext, step_key: str) -> dict:
         elif step_key == "agent_issue":
             st = _with_retry(lambda: _step_agent_issue(ctx, context, page, grow_url, agent_url, diag))
         elif step_key == "cloud_practice":
-            st = _with_retry(lambda: _step_weekly_cloud_practice(ctx, context, page, grow_url))
+            st = _with_retry(lambda: _step_weekly_cloud_practice(ctx, context, page, grow_url, diag))
         else:
             return {"step": step_key, "status": "invalid_step"}
 
