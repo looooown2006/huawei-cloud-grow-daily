@@ -211,34 +211,82 @@ def _step_checkin(page, grow_url: str) -> str:
 
 
 def _tick_agreement_checkboxes(page) -> bool:
-    """Safely check visible unchecked agreement checkboxes (never unchecks an already-checked box)."""
+    """Safely check unchecked agreement checkboxes (handles TinyVue/Element hidden inputs, never clicks <a> links)."""
     ticked = False
-    try:
-        cbs = page.locator("input[type='checkbox']")
-        for i in range(min(cbs.count(), 8)):
-            cb = cbs.nth(i)
-            try:
-                if cb.is_visible() and not cb.is_checked():
-                    cb.click(force=True, timeout=3000)
-                    time.sleep(0.6)
-                    ticked = True
-            except Exception:
-                continue
-    except Exception:
-        pass
+
+    # 1. Click visible UI checkbox boxes directly (avoids clicking <a> protocol links inside labels)
+    for box_sel in [
+        ".tiny-checkbox__inner",
+        ".tiny-checkbox__input",
+        ".el-checkbox__inner",
+        ".ti-checkbox",
+    ]:
+        try:
+            boxes = page.locator(box_sel)
+            for i in range(min(boxes.count(), 6)):
+                box = boxes.nth(i)
+                try:
+                    if not box.is_visible():
+                        continue
+                    already = box.evaluate(
+                        """(el) => {
+                            const wrap = el.closest('label, .tiny-checkbox, .el-checkbox') || el.parentElement;
+                            if (!wrap) return false;
+                            if (wrap.classList.contains('is-checked')) return true;
+                            const inp = wrap.querySelector("input[type='checkbox']");
+                            return !!(inp && inp.checked);
+                        }"""
+                    )
+                    if not already:
+                        box.click(timeout=3000)
+                        time.sleep(0.6)
+                        ticked = True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+    # 2. Direct input[type='checkbox'] (including opacity:0 TinyVue .tiny-checkbox__original)
+    if not ticked:
+        try:
+            cbs = page.locator("input.tiny-checkbox__original, input[type='checkbox']")
+            for i in range(min(cbs.count(), 8)):
+                cb = cbs.nth(i)
+                try:
+                    if cb.is_checked():
+                        continue
+                    if cb.is_visible():
+                        cb.click(force=True, timeout=3000)
+                        time.sleep(0.6)
+                        ticked = True
+                    else:
+                        # Hidden input inside visible wrapper (e.g. TinyVue)
+                        parent_vis = cb.evaluate(
+                            """(el) => {
+                                const w = el.closest('label, .tiny-checkbox, .el-checkbox') || el.parentElement;
+                                return !!(w && w.offsetParent !== null);
+                            }"""
+                        )
+                        if parent_vis:
+                            cb.check(force=True, timeout=3000)
+                            time.sleep(0.6)
+                            ticked = True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    # 3. Label fallback: click far-left edge (x=8, y=10) so we never hit embedded <a> declaration links
     if not ticked:
         for lbl_sel in [
+            "label:has-text('我已经阅读并同意')",
             "label:has-text('我已阅读并同意')",
             "label:has-text('阅读并同意')",
             "label:has-text('同意协议')",
-            "text=我已阅读并同意",
-            ".ti-checkbox",
-            ".el-checkbox__inner",
         ]:
             try:
                 loc = page.locator(lbl_sel).first
                 if loc.count() > 0 and loc.is_visible():
-                    # Avoid toggling if wrapped input is already checked
                     already = False
                     try:
                         inp = loc.locator("input[type='checkbox']").first
@@ -247,7 +295,7 @@ def _tick_agreement_checkboxes(page) -> bool:
                     except Exception:
                         pass
                     if not already:
-                        loc.click(timeout=3000)
+                        loc.click(position={"x": 8, "y": 10}, timeout=3000)
                         time.sleep(0.6)
                         ticked = True
                     break
@@ -259,19 +307,20 @@ def _tick_agreement_checkboxes(page) -> bool:
 def _enter_free_trial_workspace(page) -> bool:
     """Strict ordered flow for DevSpace & Cloud Practice:
     1) Dismiss #ecoDevUserProtocol
-    2) Select 免费体验版 / 体验版 / 免费版 (never paid tiers)
-    3) Tick agreement checkbox (同意协议)
-    4) Click 进入 / 立即体验 / 同意并继续 / 确认进入
+    2) Select 免费体验版 / 体验版 / 免费试用 / 免费版 (never paid/持久化版 tiers)
+    3) Tick agreement checkbox (TinyVue/Element safe, avoids clicking <a> links)
+    4) Click 立即进入 / 同意并继续 / 立即体验 / 进入 / 立即开通(only when 0元/月 free text confirmed)
     5) Handle secondary AK/SK or protocol confirmation dialogs
     """
     _dismiss_eco_protocol(page)
     entered = False
 
-    # Step 1: Select free trial tier (never select paid tiers)
+    # Step 1: Select free trial tier (never select paid / 持久化版 tiers)
     for tier_sel in [
         "text=免费体验版",
         "button:has-text('免费体验版')",
         "div:has-text('免费体验版')",
+        "text=免费试用",
         "text=体验版",
         "button:has-text('体验版')",
         "text=免费版",
@@ -280,18 +329,24 @@ def _enter_free_trial_workspace(page) -> bool:
             loc = page.locator(tier_sel).first
             if loc.count() > 0 and loc.is_visible():
                 txt = (loc.inner_text(timeout=2000) or "").strip()
-                if len(txt) < 120 and not any(bad in txt for bad in ("付费", "按需", "包年", "包月", "元/")):
+                if len(txt) < 160 and not any(bad in txt for bad in ("付费", "按需", "包年", "包月", "持久化版", "核时计费")):
                     loc.click(timeout=4000)
                     time.sleep(1.5)
                     break
         except Exception:
             continue
 
-    # Step 2: Tick agreement checkbox(es) BEFORE clicking Enter
+    # Step 2: Tick agreement checkbox(es) BEFORE clicking Enter / Activate
     _tick_agreement_checkboxes(page)
 
-    # Step 3: Click Enter / Launch button
-    for enter_sel in [
+    # Step 3: Click Enter / Launch button (only allow '立即开通' when free 0元/月 copy is verified)
+    body_txt = _visible_body_text(page)
+    free_activate_safe = (
+        any(k in body_txt for k in ("0元/月", "此版本免费使用", "免费使用", "免费体验", "不消耗任何额度"))
+        and not any(bad in body_txt for bad in ("立即支付", "确认付款", "待支付订单", "按需购买"))
+    )
+    enter_selectors = [
+        "button:has-text('立即进入')",
         "button:has-text('同意并继续')",
         "button:has-text('立即体验')",
         "a:has-text('立即体验')",
@@ -302,8 +357,12 @@ def _enter_free_trial_workspace(page) -> bool:
         "a:has-text('进入')",
         "button:has-text('确认进入')",
         "button:has-text('开始体验')",
-        "button:has-text('确定')",
-    ]:
+    ]
+    if free_activate_safe:
+        enter_selectors.append("button:has-text('立即开通')")
+    enter_selectors.append("button:has-text('确定')")
+
+    for enter_sel in enter_selectors:
         try:
             loc = page.locator(enter_sel).first
             if loc.count() > 0 and loc.is_visible():
@@ -311,9 +370,13 @@ def _enter_free_trial_workspace(page) -> bool:
                 cls = (loc.get_attribute("class") or "").lower()
                 if disabled is not None or "disabled" in cls:
                     _tick_agreement_checkboxes(page)
-                    time.sleep(0.8)
+                    time.sleep(1.0)
+                    disabled = loc.get_attribute("disabled")
+                    cls = (loc.get_attribute("class") or "").lower()
+                    if disabled is not None or "disabled" in cls:
+                        continue
                 loc.click(timeout=6000)
-                time.sleep(3.5)
+                time.sleep(4.0)
                 entered = True
                 break
         except Exception:
@@ -1077,17 +1140,39 @@ def _step_weekly_cloud_practice(
         if LOGIN_URL_RE.search(active.url or ""):
             return "needs_login"
 
-        # Ordered free-trial flow: select 免费体验版 -> tick 同意协议 -> click 进入 -> handle AK/SK/protocol
-        before_enter_pages = len(context.pages)
-        _enter_free_trial_workspace(active)
-        if len(context.pages) > before_enter_pages:
-            active = context.pages[-1]
+        # Ordered free-trial flow:
+        # 1) version-select (体验版 -> 立即进入)
+        # 2) DevSpace first-open free modal (0元/月 -> TinyVue checkbox -> 立即开通)
+        # 3) secondary AK/SK / protocol confirmation
+        for _round in range(3):
+            before_enter_pages = len(context.pages)
+            _enter_free_trial_workspace(active)
+            # Pick newest non-declaration tab if a new tab opened
+            if len(context.pages) > before_enter_pages:
+                for cand_pg in reversed(context.pages):
+                    cand_u = (cand_pg.url or "").lower()
+                    if "/declaration/" in cand_u:
+                        try:
+                            cand_pg.close()
+                        except Exception:
+                            pass
+                        continue
+                    active = cand_pg
+                    break
             try:
                 active.wait_for_load_state("networkidle", timeout=15000)
             except Exception:
                 pass
             time.sleep(4.0)
-            _enter_free_trial_workspace(active)
+            cur_u = (active.url or "").lower()
+            cur_t = _visible_body_text(active)
+            still_gate = (
+                "/version-select" in cur_u
+                or "请选择要进入的版本" in cur_t
+                or (active.locator("button:has-text('立即开通')").locator("visible=true").count() > 0)
+            )
+            if not still_gate:
+                break
 
         if LOGIN_URL_RE.search(active.url or ""):
             return "needs_login"
@@ -1100,10 +1185,18 @@ def _step_weekly_cloud_practice(
                 diag["每周鸿蒙云端实践"] = f"billing_guard_triggered url={active.url} shot={shot}"
             return "failed"
 
-        # If in 作业中心 / DevSpace / CloudIDE, trigger free creation / git pull / build actions
+        # Exclude version-select / declaration / still-open activation modal from workspace detection
         active_url = active.url or ""
-        in_workspace = any(k in active_url.lower() for k in ("/cloud", "devstation", "cloudide", "codearts", "workspace")) or any(
-            k in active_text for k in ("作业中心", "创建项目", "开始实践", "开发环境", "编译", "构建", "工作台")
+        active_url_l = active_url.lower()
+        blocked_on_gate = (
+            "/version-select" in active_url_l
+            or "/declaration/" in active_url_l
+            or "请选择要进入的版本" in active_text
+            or (active.locator("button:has-text('立即开通')").locator("visible=true").count() > 0)
+        )
+        in_workspace = (not blocked_on_gate) and (
+            any(k in active_url_l for k in ("devstation", "cloudide", "codearts", "workspace"))
+            or any(k in active_text for k in ("作业中心", "创建项目", "开始实践", "开发环境", "编译", "构建", "工作台"))
         )
         if in_workspace:
             for action_sel in [
