@@ -299,6 +299,25 @@ def _is_grow_actually_logged_in(page, wait_ms: int = 12000) -> bool:
     return ("已完成 0/1" in body_txt) or ("已完成 1/1" in body_txt)
 
 
+def _find_first_visible(page, selectors: list[str], wait_timeout_ms: int = 0):
+    """Return the first visible locator matching selectors in strict priority order (never CSS comma DOM order)."""
+    deadline = time.time() + max(0.0, wait_timeout_ms / 1000.0)
+    while True:
+        for sel in selectors:
+            try:
+                loc = page.locator(sel)
+                cnt = loc.count()
+                for i in range(min(cnt, 5)):
+                    cand = loc.nth(i)
+                    if cand.is_visible():
+                        return cand
+            except Exception:
+                continue
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.3)
+
+
 def _log_auto_login(ctx: AccountContext, record: dict) -> None:
     log_file = ctx.logs_dir / f"auto-login-{today_bj()}.jsonl"
     record = {"at": now_bj().isoformat(), **record}
@@ -422,7 +441,24 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                             )
                             time.sleep(4.0)
 
-                    pwd_inp = page.locator("input[type='password']:visible").first
+                    if "grow.developer.huaweicloud.com" in (page.url or ""):
+                        page.goto(
+                            "https://auth.huaweicloud.com/authui/login.html?service=https%3A%2F%2Fgrow.developer.huaweicloud.com%2F#/login",
+                            wait_until="domcontentloaded",
+                            timeout=30000,
+                        )
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=10000)
+                        except Exception:
+                            pass
+                        time.sleep(2.5)
+
+                    pwd_selectors = [
+                        "input.hwid-input-pwd",
+                        "input[ht='input_pwdlogin_pwd']",
+                        "input[type='password']",
+                    ]
+                    pwd_inp = _find_first_visible(page, pwd_selectors)
                     if login_mode == "email":
                         # Switch to email / verification-code login tab
                         for tab_sel in ["text=邮箱登录", "text=验证码登录", "text=短信/邮箱登录", "text=邮箱验证码登录"]:
@@ -435,10 +471,20 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                             except Exception:
                                 continue
                         _switch_to_email_verification(page)
-                        email_inp = page.locator(
-                            "input[placeholder*='邮箱']:visible, input[type='email']:visible, input[type='text']:visible"
-                        ).first
-                        email_inp.wait_for(state="visible", timeout=12000)
+                        email_inp = _find_first_visible(
+                            page,
+                            [
+                                "input[placeholder*='邮箱']",
+                                "input[type='email']",
+                                "input[name='userAccount']",
+                                "input[placeholder*='账号']",
+                                "form input[type='text']:not([placeholder*='搜索']):not([name*='search']):not([id*='search'])",
+                            ],
+                            wait_timeout_ms=12000,
+                        )
+                        if email_inp is None:
+                            raise RuntimeError(f"email_input_not_found url={page.url}")
+                        email_inp.click(timeout=3000)
                         email_inp.fill(email_addr)
                         send_ts = time.time()
                         get_btn = page.locator("text=获取验证码, button:has-text('获取验证码')").first
@@ -449,8 +495,18 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                             res = {"ok": False, "reason": "email_otp_timeout", "needs_human": True}
                             _log_auto_login(ctx, res)
                             return res
-                        otp_inp = page.locator("input[placeholder*='验证码']:visible, input[name*='code']:visible").first
-                        otp_inp.wait_for(state="visible", timeout=8000)
+                        otp_inp = _find_first_visible(
+                            page,
+                            [
+                                "input[placeholder*='验证码']",
+                                "input[name*='code']",
+                                "input[name*='authCode']",
+                                "form input[type='text']:not([placeholder*='搜索']):not([name*='search']):not([id*='search'])",
+                            ],
+                            wait_timeout_ms=8000,
+                        )
+                        if otp_inp is None:
+                            raise RuntimeError(f"otp_input_not_found url={page.url}")
                         otp_inp.fill(code)
                         submit = (
                             page.locator("span.hwid-text-container, button, div.btnDiv, #btn_submit")
@@ -461,7 +517,7 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                         if submit.count() > 0:
                             submit.click(timeout=5000)
                         else:
-                            pwd_inp.press("Enter")
+                            otp_inp.press("Enter")
                         time.sleep(4)
                     else:
                         # Switch to password login tab if QR tab is shown
@@ -475,12 +531,27 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                             except Exception:
                                 continue
 
-                        # Fill username & password (in-memory only)
-                        user_inp = page.locator(
-                            "input[name='userAccount']:visible, input.userAccount:visible, input[placeholder*='手机号']:visible, input[placeholder*='账号']:visible, input[type='text']:visible"
-                        ).first
-                        pwd_inp = page.locator("input.hwid-input-pwd:visible, input[type='password']:visible").first
-                        user_inp.wait_for(state="visible", timeout=12000)
+                        # Fill username & password (in-memory only; strict priority avoids top search box)
+                        user_inp = _find_first_visible(
+                            page,
+                            [
+                                "input[name='userAccount']",
+                                "input.userAccount",
+                                "input.hwid-input-userAccount",
+                                "input[ht='input_pwdlogin_account']",
+                                "input[placeholder*='华为账号']",
+                                "input[placeholder*='手机号']",
+                                "input[placeholder*='账号']",
+                                "input[placeholder*='邮箱']",
+                                "form input[type='text']:not([placeholder*='搜索']):not([name*='search']):not([id*='search'])",
+                            ],
+                            wait_timeout_ms=12000,
+                        )
+                        pwd_inp = _find_first_visible(page, pwd_selectors, wait_timeout_ms=8000)
+                        if user_inp is None or pwd_inp is None:
+                            raise RuntimeError(
+                                f"login_inputs_not_found user={user_inp is not None} pwd={pwd_inp is not None} url={page.url}"
+                            )
                         user_inp.click(timeout=3000)
                         user_inp.fill(username)
                         pwd_inp.click(timeout=3000)
@@ -516,7 +587,18 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                                 get_btn.click(timeout=5000)
                                 code = mail_otp.fetch_huawei_otp(send_ts, timeout_sec=75)
                                 if code:
-                                    otp_inp = page.locator("input[placeholder*='验证码']:visible, input[type='text']:visible").first
+                                    otp_inp = _find_first_visible(
+                                        page,
+                                        [
+                                            "input[placeholder*='验证码']",
+                                            "input[name*='code']",
+                                            "input[name*='authCode']",
+                                            "form input[type='text']:not([placeholder*='搜索']):not([name*='search']):not([id*='search'])",
+                                        ],
+                                        wait_timeout_ms=6000,
+                                    )
+                                    if otp_inp is None:
+                                        raise RuntimeError(f"mfa_otp_input_not_found url={page.url}")
                                     otp_inp.fill(code)
                                     ok_btn = page.locator(
                                         "button:has-text('确定'):visible, button:has-text('验证'):visible, button:has-text('下一步'):visible, div.btnDiv:has-text('确定'):visible"
@@ -531,7 +613,7 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
 
                         if not email_otp_done:
                             try:
-                                if pwd_inp.is_visible():
+                                if pwd_inp is not None and pwd_inp.is_visible():
                                     pwd_inp.fill("")
                             except Exception:
                                 pass
@@ -572,7 +654,21 @@ def auto_heal(ctx: AccountContext, headless: bool = False, login_mode: str = "au
                         break
                     last_reason = f"login_timeout_url={page.url}"
                 except Exception as exc:
-                    last_reason = f"non_risk_error: {exc}"
+                    shot_name = ""
+                    try:
+                        for p_el in page.locator("input[type='password']").all():
+                            if p_el.is_visible():
+                                p_el.fill("")
+                    except Exception:
+                        pass
+                    try:
+                        ts = now_bj().strftime("%Y%m%d-%H%M%S")
+                        shot = ctx.logs_dir / f"heal-fail-{ts}.png"
+                        page.screenshot(path=str(shot), full_page=False, timeout=5000)
+                        shot_name = shot.name
+                    except Exception:
+                        pass
+                    last_reason = f"non_risk_error: {str(exc).splitlines()[0][:140]} url={page.url} shot={shot_name}"
 
         if succeeded:
             pin_cookies(ctx)
